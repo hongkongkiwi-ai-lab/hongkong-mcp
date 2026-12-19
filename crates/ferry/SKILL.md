@@ -1,6 +1,6 @@
 ---
 name: hongkong-ferry-skill
-description: Hong Kong ferry routes, live next-sailing ETAs and published timetables for Hong Kong & Kowloon Ferry (HKKF: Central–Lamma, Peng Chau, Hei Ling Chau) and Sun Ferry (Central–Cheung Chau, Central–Mui Wo, North Point–Hung Hom, North Point–Kowloon City). Use for any question about Hong Kong ferries, outlying islands, piers, sailing times or the next boat.
+description: "Hong Kong ferry routes, live next-sailing ETAs and published timetables for Hong Kong & Kowloon Ferry (HKKF: Central–Lamma, Peng Chau, Hei Ling Chau) and Sun Ferry (Central–Cheung Chau, Central–Mui Wo, North Point–Hung Hom, North Point–Kowloon City). Use for any question about Hong Kong ferries, outlying islands, piers, sailing times or the next boat."
 license: MIT
 ---
 
