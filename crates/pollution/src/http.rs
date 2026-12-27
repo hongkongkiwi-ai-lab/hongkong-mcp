@@ -46,15 +46,17 @@ pub fn configure_cache(no_cache: bool, max_age: Option<u64>) {
     MAX_AGE.store(max_age.unwrap_or(NO_OVERRIDE), Ordering::Relaxed);
 }
 
-fn agent() -> ureq::Agent {
+fn agent(url: &str) -> Result<ureq::Agent> {
     let read = Duration::from_secs(timeout_secs());
     let connect = read.min(CONNECT_TIMEOUT);
-    ureq::AgentBuilder::new()
+    let builder = ureq::AgentBuilder::new()
         .timeout_connect(connect)
         .timeout_read(read)
         .timeout_write(read)
-        .user_agent(USER_AGENT)
-        .build()
+        .user_agent(USER_AGENT);
+    let builder =
+        crate::proxy::apply_proxy(builder, url).map_err(|message| Error::http(url, message))?;
+    Ok(builder.build())
 }
 
 /// Read timeout in seconds, from `HKPOLLUTION_TIMEOUT_SECS` when set.
@@ -82,7 +84,7 @@ fn attempts() -> u32 {
 /// value is 1..=5. Every other non-2xx status fails immediately. Any terminal
 /// problem becomes [`Error::Http`].
 pub fn get_text(url: &str) -> Result<String> {
-    let agent = agent();
+    let agent = agent(url)?;
     let total = attempts();
     let mut attempt = 1;
     loop {
@@ -146,7 +148,7 @@ pub fn get_cached(url: &str, ttl_secs: u64) -> Result<String> {
 ///
 /// Returns `Ok(None)` for `304 Not Modified`.
 fn get_conditional(url: &str, modified_since: Option<i64>) -> Result<Option<String>> {
-    let agent = agent();
+    let agent = agent(url)?;
     let total = attempts();
     let header = modified_since.map(crate::rfc1123_from_unix);
     let mut attempt = 1;

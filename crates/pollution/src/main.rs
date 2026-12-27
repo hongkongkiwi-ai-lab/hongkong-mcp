@@ -9,8 +9,8 @@ use hongkong_pollution_skill::model::{
 };
 use hongkong_pollution_skill::{
     Error, Result, VERSION, advice, advice::Lang, aqhi, aqhi24, beach, brief, digest, doctor,
-    epd_app, http, mcp, pollutants, praise, radiation, recycling, redtide, stats, uv, watch, water,
-    weather,
+    epd_app, http, mcp, mcp_http, pollutants, praise, proxy, radiation, recycling, redtide, stats,
+    uv, watch, water, weather,
 };
 
 mod update;
@@ -52,7 +52,8 @@ USAGE:
     hkpollution about      [--json]
     hkpollution doctor     [--json]
     hkpollution update     [--check] [--force]
-    hkpollution mcp
+    hkpollution mcp        [--http] [--host <addr>] [--port <port>] [--api-key <key>]
+    hkpollution serve      [--host <addr>] [--port <port>] [--api-key <key>]
     hkpollution --help | --version
 
 OPTIONS:
@@ -76,6 +77,12 @@ OPTIONS:
     --no-cache         bypass the on-disk TTL cache for this run
     --max-age <secs>   override this run's cache TTL; 0 refetches and rewrites
     --refresh          alias for --max-age 0
+    --proxy <url>      outbound proxy URL (http/https/socks5/socks5h/socks4/socks4a);
+                       overrides MCP_PROXY/HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY
+    --no-proxy <list>  comma-separated host/domain bypass list; overrides NO_PROXY
+    --host <addr>      bind address for `serve` / `mcp --http` (default: MCP_HOST or 127.0.0.1)
+    --port <port>      TCP port for `serve` / `mcp --http` (default: MCP_PORT, PORT, or 8080)
+    --api-key <key>    optional Bearer / X-API-Key token for `/mcp` (default: MCP_API_KEY)
 
 EXIT CODES:
     0 success, 1 network/upstream/io failure or a failing doctor check,
@@ -100,9 +107,13 @@ fn main() {
 }
 
 fn run(args: &[String]) -> Result<()> {
-    let Some(command) = args.first() else {
+    let (cli_proxy, cli_no_proxy, remaining) = extract_global_proxy_args(args)?;
+    proxy::set_cli_overrides(cli_proxy, cli_no_proxy);
+
+    let Some(command) = remaining.first() else {
         return Err(Error::usage("missing command"));
     };
+    let rest = &remaining[1..];
     match command.as_str() {
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
@@ -112,38 +123,180 @@ fn run(args: &[String]) -> Result<()> {
             println!("hkpollution {VERSION}");
             Ok(())
         }
-        "mcp" => {
-            if args.len() > 1 {
-                return Err(Error::usage("`mcp` does not take arguments"));
-            }
-            mcp::serve()
-        }
-        "aqhi" => command_aqhi(&args[1..]),
-        "pollutants" => command_pollutants(&args[1..]),
-        "forecast" => command_forecast(&args[1..]),
-        "history" => command_history(&args[1..]),
-        "street" => command_street(&args[1..]),
-        "summary" => command_summary(&args[1..]),
-        "weather" => command_weather(&args[1..]),
-        "beach" => command_beach(&args[1..]),
-        "river" => command_water(&args[1..], water::Kind::River),
-        "marine" => command_water(&args[1..], water::Kind::Marine),
-        "red-tide" | "redtide" => command_red_tide(&args[1..]),
-        "radiation" => command_radiation(&args[1..]),
-        "uv" => command_uv(&args[1..]),
-        "stats" => command_stats(&args[1..]),
-        "compare" => command_compare(&args[1..]),
-        "digest" => command_digest(&args[1..]),
-        "recycling" => command_recycling(&args[1..]),
-        "watch" => command_watch(&args[1..]),
-        "advice" => command_advice(&args[1..]),
-        "brief" => command_brief(&args[1..]),
-        "map" => command_map(&args[1..]),
-        "about" => command_about(&args[1..]),
-        "doctor" => command_doctor(&args[1..]),
-        "update" => command_update(&args[1..]),
+        "mcp" => command_mcp(rest, false),
+        "serve" => command_mcp(rest, true),
+        "aqhi" => command_aqhi(rest),
+        "pollutants" => command_pollutants(rest),
+        "forecast" => command_forecast(rest),
+        "history" => command_history(rest),
+        "street" => command_street(rest),
+        "summary" => command_summary(rest),
+        "weather" => command_weather(rest),
+        "beach" => command_beach(rest),
+        "river" => command_water(rest, water::Kind::River),
+        "marine" => command_water(rest, water::Kind::Marine),
+        "red-tide" | "redtide" => command_red_tide(rest),
+        "radiation" => command_radiation(rest),
+        "uv" => command_uv(rest),
+        "stats" => command_stats(rest),
+        "compare" => command_compare(rest),
+        "digest" => command_digest(rest),
+        "recycling" => command_recycling(rest),
+        "watch" => command_watch(rest),
+        "advice" => command_advice(rest),
+        "brief" => command_brief(rest),
+        "map" => command_map(rest),
+        "about" => command_about(rest),
+        "doctor" => command_doctor(rest),
+        "update" => command_update(rest),
         other => Err(Error::usage(format!("unknown command: {other}"))),
     }
+}
+
+fn extract_global_proxy_args(
+    args: &[String],
+) -> Result<(Option<String>, Option<String>, Vec<String>)> {
+    let mut cli_proxy: Option<String> = None;
+    let mut cli_no_proxy: Option<String> = None;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--proxy" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(Error::usage("--proxy requires a URL"));
+            };
+            cli_proxy = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--proxy=") {
+            cli_proxy = Some(val.to_string());
+            i += 1;
+        } else if arg == "--no-proxy" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(Error::usage("--no-proxy requires a comma-separated list"));
+            };
+            cli_no_proxy = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--no-proxy=") {
+            cli_no_proxy = Some(val.to_string());
+            i += 1;
+        } else {
+            remaining.push(arg.clone());
+            i += 1;
+        }
+    }
+    Ok((cli_proxy, cli_no_proxy, remaining))
+}
+
+fn command_mcp(args: &[String], force_http: bool) -> Result<()> {
+    if !force_http && args.is_empty() {
+        return mcp::serve();
+    }
+
+    let mut http_mode = force_http;
+    let mut host: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut api_key: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--http" => {
+                http_mode = true;
+                i += 1;
+            }
+            "--host" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(Error::usage("--host requires a value"));
+                };
+                host = Some(val.clone());
+                http_mode = true;
+                i += 2;
+            }
+            "--port" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(Error::usage("--port requires a value"));
+                };
+                let parsed = val
+                    .parse::<u16>()
+                    .map_err(|_| Error::usage(format!("invalid --port value: {val}")))?;
+                port = Some(parsed);
+                http_mode = true;
+                i += 2;
+            }
+            "--api-key" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(Error::usage("--api-key requires a value"));
+                };
+                api_key = Some(val.clone());
+                http_mode = true;
+                i += 2;
+            }
+            arg if arg.starts_with("--host=") => {
+                host = Some(arg["--host=".len()..].to_string());
+                http_mode = true;
+                i += 1;
+            }
+            arg if arg.starts_with("--port=") => {
+                let val = &arg["--port=".len()..];
+                let parsed = val
+                    .parse::<u16>()
+                    .map_err(|_| Error::usage(format!("invalid --port value: {val}")))?;
+                port = Some(parsed);
+                http_mode = true;
+                i += 1;
+            }
+            arg if arg.starts_with("--api-key=") => {
+                api_key = Some(arg["--api-key=".len()..].to_string());
+                http_mode = true;
+                i += 1;
+            }
+            other => {
+                let cmd_name = if force_http { "serve" } else { "mcp" };
+                return Err(Error::usage(format!(
+                    "unknown option for `{cmd_name}`: {other}"
+                )));
+            }
+        }
+    }
+
+    if !http_mode {
+        return mcp::serve();
+    }
+
+    let resolved_host = host
+        .or_else(|| {
+            std::env::var("MCP_HOST")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| mcp_http::DEFAULT_HOST.to_string());
+
+    let resolved_port = match port {
+        Some(p) => p,
+        None => {
+            let env_port = std::env::var("MCP_PORT")
+                .ok()
+                .or_else(|| std::env::var("PORT").ok());
+            match env_port.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => raw
+                    .parse::<u16>()
+                    .map_err(|_| Error::usage(format!("invalid MCP_PORT/PORT value: {raw}")))?,
+                None => mcp_http::DEFAULT_PORT,
+            }
+        }
+    };
+
+    let resolved_api_key = api_key
+        .or_else(|| std::env::var("MCP_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    mcp_http::serve(&mcp_http::HttpConfig {
+        host: resolved_host,
+        port: resolved_port,
+        api_key: resolved_api_key,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

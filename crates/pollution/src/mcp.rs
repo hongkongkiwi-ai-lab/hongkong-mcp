@@ -49,16 +49,38 @@ pub fn serve() -> Result<()> {
     Ok(())
 }
 
-/// Turn one input line into an optional response.
-fn handle_line(line: &str) -> Option<Value> {
+/// Turn one JSON-RPC payload string into an optional response.
+#[must_use]
+pub fn handle_line(line: &str) -> Option<Value> {
     match serde_json::from_str::<Value>(line) {
-        Ok(request) => dispatch(&request),
+        Ok(request) => handle_value(&request),
         Err(error) => Some(error_response(
             None,
             PARSE_ERROR,
             &format!("parse error: {error}"),
         )),
     }
+}
+
+/// Dispatch a parsed JSON-RPC 2.0 request (or batch of requests).
+#[must_use]
+pub fn handle_value(request: &Value) -> Option<Value> {
+    if let Some(items) = request.as_array() {
+        if items.is_empty() {
+            return Some(error_response(
+                None,
+                INVALID_REQUEST,
+                "invalid request: empty batch",
+            ));
+        }
+        let responses: Vec<Value> = items.iter().filter_map(dispatch).collect();
+        return if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        };
+    }
+    dispatch(request)
 }
 
 fn dispatch(request: &Value) -> Option<Value> {

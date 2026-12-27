@@ -60,12 +60,13 @@ cargo install --git https://github.com/hongkong-ai-labs/hongkong-pollution-skill
 brew tap hongkong-ai-labs/tap && brew install hkpollution
 ```
 
-**Container** — a small multi-arch image, or build it locally:
+**Container** — a small multi-arch OCI image, or build it locally:
 
 ```sh
 docker run --rm ghcr.io/hongkong-ai-labs/hkpollution aqhi --json
 docker build -t hkpollution .
 docker run --rm hkpollution aqhi --json
+docker run --rm -p 8080:8080 -e MCP_API_KEY=change-me hkpollution serve
 ```
 
 Apple's `container` runtime uses the same OCI image:
@@ -74,6 +75,7 @@ Apple's `container` runtime uses the same OCI image:
 container build -t hkpollution .
 container run --rm hkpollution aqhi --json
 container run --rm -i hkpollution mcp
+container run --rm -p 8080:8080 -e MCP_API_KEY=change-me hkpollution serve
 ```
 
 Whichever route you take:
@@ -115,7 +117,8 @@ method: cargo install, the release installer, a source rebuild or Homebrew.
 | `hkpollution watch` | Alert loop over AQHI, active red tides and radiation, with `--once` for cron | lines or NDJSON |
 | `hkpollution map` | PRAISE-HK raster tile link for a bounding box | report or `--json` |
 | `hkpollution about` | The app's about pages, privacy policy and long-term air quality links | report or `--json` |
-| `hkpollution mcp` | All of the above as MCP tools over stdio | JSON-RPC |
+| `hkpollution mcp` | All of the above as MCP tools over stdio (or `--http` for Streamable HTTP) | JSON-RPC |
+| `hkpollution serve` | MCP Streamable HTTP server (`/mcp` + `/health`) | JSON-RPC over HTTP |
 
 The four documented datasets read official endpoints only. `forecast`,
 `history` and `street` use the app APIs behind the EPD and PRAISE-HK mobile
@@ -510,6 +513,66 @@ $ printf '%s\n' \
 
 Unknown methods answer `-32601`, unparsable lines answer `-32700`, and the
 server keeps serving until stdin closes.
+
+### Streamable HTTP (`serve` / `mcp --http`)
+
+Run the MCP server over Streamable HTTP with `hkpollution serve` (or `hkpollution mcp --http`):
+
+```sh
+hkpollution serve --host 127.0.0.1 --port 8080
+# With optional API key protection (Authorization: Bearer <key> or X-API-Key: <key>):
+hkpollution serve --host 0.0.0.0 --port 8080 --api-key "$MCP_API_KEY"
+```
+
+Endpoints:
+
+- `POST /mcp` — JSON-RPC 2.0 request/batch handler (`200 OK` JSON or `202 Accepted` for notifications).
+- `DELETE /mcp` — `204 No Content` stateless session cleanup.
+- `GET /health` — `200 OK` JSON health check (`{"service":"hongkong-pollution-skill","version":"..."}`, unauthenticated).
+
+Configuration defaults: `--host` falls back to `MCP_HOST` or `127.0.0.1`; `--port` falls back to `MCP_PORT`, `PORT`, or `8080`; `--api-key` falls back to `MCP_API_KEY` (unauthenticated when unset).
+
+### Docker & Apple Container
+
+The multi-arch `Dockerfile` works with both Docker and Apple Container (`container build` / `container run`):
+
+```sh
+# Docker
+docker build -t hkpollution .
+docker run --rm hkpollution aqhi --json
+docker run --rm -i hkpollution mcp
+docker run --rm -p 8080:8080 -e MCP_API_KEY=secret hkpollution serve
+
+# Apple Container
+container build -t hkpollution .
+container run --rm hkpollution aqhi --json
+container run --rm -i hkpollution mcp
+container run --rm -p 8080:8080 -e MCP_API_KEY=secret hkpollution serve
+```
+
+## Outbound proxy
+
+Every HTTP request honours global proxy CLI flags and standard proxy environment variables.
+
+Supported schemes: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://` (with optional `user:pass@host:port` credentials).
+
+Global CLI flags (accepted before or after the subcommand):
+
+- `--proxy <URL>` — outbound proxy URL; overrides `MCP_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `SOCKS_PROXY` (case-insensitive).
+- `--no-proxy <LIST>` — comma-separated host/domain bypass list; overrides `NO_PROXY` / `no_proxy`.
+
+Precedence:
+
+1. Explicit CLI flags (`--proxy`, `--no-proxy`) override all proxy environment variables.
+2. `MCP_PROXY` / `mcp_proxy` routes all schemes.
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY` (uppercase checked before lowercase).
+
+Override warning: if both `--proxy` and any proxy environment variable are set, or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set, a redacted warning (credentials masked as `***`) is printed to `stderr` (never `stdout`, keeping MCP stdio JSON-RPC framing intact).
+
+```sh
+hkpollution --proxy socks5h://127.0.0.1:1080 --no-proxy localhost,127.0.0.1 aqhi --json
+MCP_PROXY=http://proxy.internal:8080 hkpollution serve --port 8080
+```
 
 ## Data sources
 
