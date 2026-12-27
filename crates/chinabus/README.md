@@ -139,17 +139,42 @@ Tools: `border_wait_times`, `search_cross_border_coaches`,
 | CLI | `hkchinabus <command>` | Interactive use and shell scripts |
 | JSON | `<command>` with `--json` | `jq`, automation, other programs |
 | MCP stdio | `hkchinabus mcp` | Desktop and CLI MCP clients |
-| Container | `docker run --rm -i hkchinabus mcp` | No local Rust toolchain |
+| MCP Streamable HTTP | `hkchinabus serve` (alias `mcp-http`) | Remote/container MCP clients (`/mcp` + `/health`) |
+| Docker | `docker run --rm -p 8080:8080 hkchinabus serve` | Multi-arch OCI container (`linux/amd64`, `linux/arm64`) |
+| Apple Container | `container run --rm -p 8080:8080 hkchinabus serve` | Native macOS OCI runtime |
 
-### MCP and authentication
+### Proxy configuration
 
-This server is **stdio-only**: the client launches the process and speaks MCP
-over stdin/stdout. There is no listening port, so there is no network
-authentication layer and no API-key setting. Optional API keys in this project
-family apply only to servers that expose an HTTP transport. Keep the process
-local and let the MCP client manage it.
+All outbound HTTP requests (CLI, MCP stdio, MCP Streamable HTTP, Docker, and
+Apple Container) support HTTP, HTTPS, and SOCKS5 proxies (`http://`, `https://`,
+`socks5://`, `socks5h://`, with optional `user:pass@` credentials).
 
-Typical client entry:
+Precedence (highest to lowest):
+
+1. Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (override all proxy
+   environment variables).
+2. `MCP_PROXY` (case-insensitive) — routes all schemes.
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+   `SOCKS_PROXY`, and `NO_PROXY` (case-insensitive; uppercase checked before
+   lowercase).
+4. Optional `MCP_PROXY_INSECURE=1` to skip TLS certificate verification for
+   corporate MITM proxies.
+
+If both `--proxy` and any proxy environment variable are set (or both
+`--no-proxy` and `NO_PROXY`/`no_proxy` are set), a redacted warning is printed
+to `stderr` (never `stdout`, keeping MCP stdio JSON-RPC framing intact) listing
+the overridden environment variable names without exposing credentials.
+
+```bash
+hkchinabus --proxy socks5h://127.0.0.1:1080 borders
+hkchinabus --proxy http://user:pass@proxy.example:8080 --no-proxy localhost,127.0.0.1 mcp
+MCP_PROXY=socks5h://127.0.0.1:1080 hkchinabus serve --host 127.0.0.1 --port 8080
+```
+
+### MCP stdio and Streamable HTTP
+
+**Stdio** (`hkchinabus mcp`): the client launches the process and speaks MCP
+over stdin/stdout. Typical client entry:
 
 ```json
 {
@@ -164,32 +189,53 @@ Typical client entry:
 
 If the client does not inherit `PATH`, use the absolute installed path.
 
-### Docker and Apple container
+**Streamable HTTP** (`hkchinabus serve` or `hkchinabus mcp-http`): exposes
+`POST /mcp` (JSON-RPC 2.0, `application/json`) and `GET /health` (unauthenticated
+health probe).
 
 ```bash
-docker build -t hkchinabus .
-docker run --rm hkchinabus --help
-docker run --rm -i hkchinabus mcp          # stdio MCP
-docker compose run --rm stdio             # same, through Compose
+hkchinabus serve --host 127.0.0.1 --port 8080
+hkchinabus serve --host 0.0.0.0 --port 8080 --api-key "$MCP_API_KEY"
 ```
 
-Apple's `container` runtime uses the same OCI image:
+- `--host` / `MCP_HOST` (default `127.0.0.1`; `0.0.0.0` in the container image)
+- `--port` / `MCP_PORT` (default `8080`)
+- `--api-key` / `MCP_API_KEY` (optional; when set, `/mcp` requires either
+  `Authorization: Bearer <token>` or `X-API-Key: <token>`, while `/health` stays
+  open for probes)
+- Non-loopback `Origin` headers are rejected by default to prevent DNS rebinding
+  (set `MCP_ALLOW_ANY_ORIGIN=1` when behind a reverse proxy).
+
+### Docker and Apple Container
+
+```bash
+# Multi-arch OCI build & run with Docker
+docker build -t hkchinabus .
+docker run --rm hkchinabus --help
+docker run --rm -i hkchinabus mcp                                     # stdio MCP
+docker run --rm -p 8080:8080 -e MCP_API_KEY=secret hkchinabus serve   # Streamable HTTP MCP
+docker compose up http                                                # HTTP via Compose
+docker compose run --rm stdio                                         # stdio via Compose
+```
+
+Apple's `container` runtime uses the same multi-arch OCI image:
 
 ```bash
 container build -t hkchinabus .
 container run --rm hkchinabus --help
 container run --rm -i hkchinabus mcp
+container run --rm -p 8080:8080 -e MCP_API_KEY=secret hkchinabus serve
 ```
 
 The runtime image contains the release binary and CA certificates, runs as a
-non-root user, and defaults to `--help` so a bare `docker run` is harmless.
+non-root user, exposes port `8080` with `MCP_HOST=0.0.0.0`, and defaults to
+`--help` so a bare `docker run` or `container run` is harmless.
 
 ### Cloudflare and WASM
 
-There is no Worker or WASM deployment. The binary talks directly to upstream
-HTTP APIs over TLS and uses a Tokio runtime; packaging it as a stdio server is
-the supported integration. A Worker would need a separate HTTP/JavaScript
-adapter and is out of scope for this repo.
+There is no Cloudflare Containers, Worker, or WASM deployment. The binary talks
+directly to upstream HTTP APIs over TLS and uses a Tokio runtime; CLI, stdio
+MCP, Streamable HTTP MCP, Docker, and Apple Container are the supported modes.
 
 ### Releases
 

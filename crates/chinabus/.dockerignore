@@ -2,8 +2,10 @@ target
 .git
 .github
 .freebuff
+.DS_Store
 *.db
 *.db-shm
 *.db-wal
+*.log
 .env
 .env.*

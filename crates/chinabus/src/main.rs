@@ -2,15 +2,16 @@
 
 mod api;
 mod mcp;
+mod mcp_http;
+mod proxy;
 mod render;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 
 use api::{Client, CoachStation};
-
-mod update;
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +23,12 @@ struct Cli {
     /// Print machine-readable JSON instead of tables.
     #[arg(long, global = true)]
     json: bool,
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://). Overrides all proxy env vars.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated host/domain bypass list. Overrides NO_PROXY/no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -80,6 +87,19 @@ enum Command {
     },
     /// Run the MCP server over stdio.
     Mcp,
+    /// Run the MCP Streamable HTTP server (/mcp + /health).
+    #[command(visible_alias = "mcp-http")]
+    Serve {
+        /// Bind host IP address (use 0.0.0.0 inside containers).
+        #[arg(long, env = "MCP_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Bind TCP port.
+        #[arg(long, env = "MCP_PORT", default_value_t = 8080)]
+        port: u16,
+        /// Optional Bearer / X-API-Key token required on /mcp.
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -111,12 +131,23 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     let client = Client::new()?;
     match cli.command {
         Command::Update { check, force } => {
             update::run(check, force)?;
         }
         Command::Mcp => mcp::serve(client).await?,
+        Command::Serve {
+            host,
+            port,
+            api_key,
+        } => {
+            let api_key = api_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            mcp_http::serve(client, &host, port, api_key).await?;
+        }
         Command::Borders { point } => {
             let mut report = client.borders().await?;
             if let Some(filter) = point {

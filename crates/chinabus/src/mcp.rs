@@ -20,11 +20,7 @@ pub async fn serve(client: Client) -> Result<()> {
         let request = match serde_json::from_str::<Value>(line) {
             Ok(request) => request,
             Err(error) => {
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {"code": -32700, "message": format!("parse error: {error}")}
-                });
+                let response = parse_error(error);
                 stdout
                     .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
                     .await?;
@@ -32,46 +28,8 @@ pub async fn serve(client: Client) -> Result<()> {
                 continue;
             }
         };
-        if request.get("id").is_none() {
+        let Some(response) = dispatch(&client, &request).await else {
             continue;
-        }
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let response = match method {
-            "initialize" => ok(
-                id,
-                json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {
-                        "name": "hongkong-chinabus",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            ),
-            "ping" => ok(id, json!({})),
-            "tools/list" => ok(id, json!({"tools": tools()})),
-            "tools/call" => match call_tool(&client, &request).await {
-                Ok(text) => ok(
-                    id,
-                    json!({"content": [{"type": "text", "text": text}], "isError": false}),
-                ),
-                Err(error) => ok(
-                    id,
-                    json!({
-                        "content": [{"type": "text", "text": format!("{error:#}")}],
-                        "isError": true
-                    }),
-                ),
-            },
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": format!("method not found: {other}")}
-            }),
         };
         stdout
             .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
@@ -79,6 +37,57 @@ pub async fn serve(client: Client) -> Result<()> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+pub fn parse_error(error: serde_json::Error) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {"code": -32700, "message": format!("parse error: {error}")}
+    })
+}
+
+/// Dispatch one parsed JSON-RPC 2.0 request. Returns `None` for notifications.
+pub async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
+    let id = request.get("id")?.clone();
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let response = match method {
+        "initialize" => ok(
+            id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "hongkong-chinabus",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "ping" => ok(id, json!({})),
+        "tools/list" => ok(id, json!({"tools": tools()})),
+        "tools/call" => match call_tool(client, request).await {
+            Ok(text) => ok(
+                id,
+                json!({"content": [{"type": "text", "text": text}], "isError": false}),
+            ),
+            Err(error) => ok(
+                id,
+                json!({
+                    "content": [{"type": "text", "text": format!("{error:#}")}],
+                    "isError": true
+                }),
+            ),
+        },
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("method not found: {other}")}
+        }),
+    };
+    Some(response)
 }
 
 fn ok(id: Value, result: Value) -> Value {

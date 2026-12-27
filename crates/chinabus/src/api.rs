@@ -130,14 +130,16 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(concat!(
                 "hongkong-chinabus-skill/",
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-chinabus-skill)"
             ))
-            .timeout(Duration::from_secs(45))
-            .build()?;
+            .timeout(Duration::from_secs(45));
+        let builder = crate::proxy::apply_proxy(builder)
+            .map_err(|err| anyhow::anyhow!("proxy configuration error: {err}"))?;
+        let http = builder.build()?;
         Ok(Self {
             http,
             cache: Mutex::new(HashMap::new()),
