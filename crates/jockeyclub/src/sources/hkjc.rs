@@ -6,9 +6,10 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use chrono::{Datelike, NaiveDate, Utc};
 use scraper::{Html, Selector};
 use serde::de::DeserializeOwned;
@@ -28,14 +29,20 @@ const FIXTURES_PAGE: &str =
 const PROFILES_PAGE: &str = "https://racing.hkjc.com/en-us/local/information";
 
 /// Transient failures that are worth retrying.
+#[cfg(feature = "native")]
 fn retryable(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
+#[cfg(feature = "native")]
 fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(400 * u64::from(attempt).max(1))
+}
+
+fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
 }
 
 /// Venue code to human name.
@@ -83,13 +90,21 @@ fn hhmm(value: &str) -> String {
     }
 }
 
-/// Cached HKJC client.
-pub struct Client {
-    http: reqwest::Client,
-    cache: Mutex<HashMap<String, (Instant, String)>>,
+/// HTTP transport abstraction so native CLI/server and Cloudflare Worker share all HKJC parsing and logic.
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(&self, url: &str, accept: &str) -> Result<String>;
+    async fn post_json(&self, url: &str, body: &Value, referer: &str) -> Result<String>;
 }
 
-impl Client {
+/// Native reqwest-backed HTTP transport with retries and proxy support.
+#[cfg(feature = "native")]
+pub struct ReqwestBackend {
+    http: reqwest::Client,
+}
+
+#[cfg(feature = "native")]
+impl ReqwestBackend {
     pub fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(concat!(
@@ -101,32 +116,17 @@ impl Client {
         let http = crate::proxy::apply_proxy(builder)
             .map_err(|e| anyhow::anyhow!(e))?
             .build()?;
-        Ok(Self {
-            http,
-            cache: Mutex::new(HashMap::new()),
-        })
+        Ok(Self { http })
     }
+}
 
-    /// Drop every cached response, so the next call fetches fresh data.
-    pub fn clear_cache(&self) {
-        self.cache.lock().expect("cache poisoned").clear();
-    }
-
-    async fn cached_text(&self, url: &str, ttl: Duration) -> Result<String> {
-        if let Some((at, body)) = self.cache.lock().expect("cache poisoned").get(url).cloned()
-            && at.elapsed() < ttl
-        {
-            return Ok(body);
-        }
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(&self, url: &str, accept: &str) -> Result<String> {
         let mut last_error = None;
         for attempt in 1..=3 {
-            match self
-                .http
-                .get(url)
-                .header("Accept", "text/html,application/xhtml+xml")
-                .send()
-                .await
-            {
+            match self.http.get(url).header("Accept", accept).send().await {
                 Ok(response) => {
                     let status = response.status();
                     if retryable(status) && attempt < 3 {
@@ -137,10 +137,6 @@ impl Client {
                     if !status.is_success() {
                         bail!("{url} returned HTTP {status}");
                     }
-                    self.cache
-                        .lock()
-                        .expect("cache poisoned")
-                        .insert(url.to_string(), (Instant::now(), body.clone()));
                     return Ok(body);
                 }
                 Err(error) => {
@@ -157,56 +153,30 @@ impl Client {
         .with_context(|| format!("requesting {url}"))
     }
 
-    async fn graphql<T: DeserializeOwned>(
-        &self,
-        operation: &str,
-        query: &str,
-        variables: Value,
-        ttl: Duration,
-    ) -> Result<T> {
-        let key = format!("gql:{operation}:{variables}");
-        if let Some((at, body)) = self
-            .cache
-            .lock()
-            .expect("cache poisoned")
-            .get(&key)
-            .cloned()
-            && at.elapsed() < ttl
-        {
-            return decode::<T>(&body).context("decoding cached HKJC response");
-        }
-        let request = || {
-            self.http
-                .post(GRAPHQL)
-                .header("Accept", "application/json")
-                .header("Referer", "https://bet.hkjc.com/")
-                .header("Origin", "https://bet.hkjc.com")
-                .json(&json!({
-                    "operationName": operation,
-                    "query": query,
-                    "variables": variables,
-                }))
-                .send()
-        };
+    async fn post_json(&self, url: &str, body: &Value, referer: &str) -> Result<String> {
         let mut last_error = None;
         for attempt in 1..=3 {
-            match request().await {
+            match self
+                .http
+                .post(url)
+                .header("Accept", "application/json")
+                .header("Referer", referer)
+                .header("Origin", referer.trim_end_matches('/'))
+                .json(body)
+                .send()
+                .await
+            {
                 Ok(response) => {
                     let status = response.status();
                     if retryable(status) && attempt < 3 {
                         tokio::time::sleep(backoff(attempt)).await;
                         continue;
                     }
-                    let body = response.text().await?;
+                    let text = response.text().await?;
                     if !status.is_success() {
-                        bail!("HKJC GraphQL returned HTTP {status}: {}", body.trim());
+                        bail!("HKJC GraphQL returned HTTP {status}: {}", text.trim());
                     }
-                    let data = decode::<T>(&body).context("decoding the HKJC GraphQL response")?;
-                    self.cache
-                        .lock()
-                        .expect("cache poisoned")
-                        .insert(key, (Instant::now(), body));
-                    return Ok(data);
+                    return Ok(text);
                 }
                 Err(error) => {
                     last_error = Some(error);
@@ -220,6 +190,97 @@ impl Client {
             .map(anyhow::Error::from)
             .unwrap_or_else(|| anyhow::anyhow!("contacting the HKJC GraphQL API")))
         .context("contacting the HKJC GraphQL API")
+    }
+}
+
+/// Cached HKJC client backed by any [`HttpBackend`].
+pub struct HkjcClient<B: HttpBackend> {
+    http: B,
+    cache: Mutex<HashMap<String, (i64, String)>>,
+}
+
+/// Default native HKJC client backed by `reqwest`.
+#[cfg(feature = "native")]
+pub type Client = HkjcClient<ReqwestBackend>;
+
+#[cfg(feature = "native")]
+impl Client {
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_backend(ReqwestBackend::new()?))
+    }
+}
+
+impl<B: HttpBackend> HkjcClient<B> {
+    pub fn with_backend(http: B) -> Self {
+        Self {
+            http,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Drop every cached response, so the next call fetches fresh data.
+    pub fn clear_cache(&self) {
+        self.cache.lock().expect("cache poisoned").clear();
+    }
+
+    async fn cached_text(&self, url: &str, ttl: Duration) -> Result<String> {
+        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        if ttl_ms > 0
+            && let Some((at, body)) = self.cache.lock().expect("cache poisoned").get(url).cloned()
+            && now_millis().saturating_sub(at) < ttl_ms
+        {
+            return Ok(body);
+        }
+        let body = self
+            .http
+            .get_text(url, "text/html,application/xhtml+xml")
+            .await?;
+        if ttl_ms > 0 {
+            self.cache
+                .lock()
+                .expect("cache poisoned")
+                .insert(url.to_string(), (now_millis(), body.clone()));
+        }
+        Ok(body)
+    }
+
+    async fn graphql<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        query: &str,
+        variables: Value,
+        ttl: Duration,
+    ) -> Result<T> {
+        let key = format!("gql:{operation}:{variables}");
+        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        if ttl_ms > 0
+            && let Some((at, body)) = self
+                .cache
+                .lock()
+                .expect("cache poisoned")
+                .get(&key)
+                .cloned()
+            && now_millis().saturating_sub(at) < ttl_ms
+        {
+            return decode::<T>(&body).context("decoding cached HKJC response");
+        }
+        let payload = json!({
+            "operationName": operation,
+            "query": query,
+            "variables": variables,
+        });
+        let body = self
+            .http
+            .post_json(GRAPHQL, &payload, "https://bet.hkjc.com/")
+            .await?;
+        let data = decode::<T>(&body).context("decoding the HKJC GraphQL response")?;
+        if ttl_ms > 0 {
+            self.cache
+                .lock()
+                .expect("cache poisoned")
+                .insert(key, (now_millis(), body));
+        }
+        Ok(data)
     }
 
     /// Race meetings and their race cards.
@@ -476,7 +537,7 @@ impl Client {
         ];
         let mut out = Vec::new();
         for (name, target) in checks {
-            let started = Instant::now();
+            let started = now_millis();
             let result = if name == "graphql" {
                 self.graphql::<MeetingsData>(
                     "raceMeetings",
@@ -489,20 +550,21 @@ impl Client {
             } else {
                 self.cached_text(&target, Duration::ZERO).await.map(|_| ())
             };
+            let elapsed = now_millis().saturating_sub(started).max(0) as u64;
             out.push(match result {
                 Ok(()) => HealthCheck {
                     name: name.to_string(),
                     url: target,
                     ok: true,
                     detail: "ok".to_string(),
-                    millis: started.elapsed().as_millis() as u64,
+                    millis: elapsed,
                 },
                 Err(error) => HealthCheck {
                     name: name.to_string(),
                     url: target,
                     ok: false,
                     detail: format!("{error:#}"),
-                    millis: started.elapsed().as_millis() as u64,
+                    millis: elapsed,
                 },
             });
         }
