@@ -13,7 +13,7 @@ const TIMETABLE: &str =
 const STATIONS: &str = "https://www.highspeed.mtr.com.hk/res/content/XRL_content_TripPlanning.json";
 
 pub async fn timetable(client: &Client, destination: &str) -> Result<HsrTimetable> {
-    let (timetable, stations) = tokio::try_join!(
+    let (timetable, stations) = futures::try_join!(
         client.get("hsr-timetable", TIMETABLE, Duration::from_secs(6 * 3600)),
         client.get("hsr-stations", STATIONS, Duration::from_secs(6 * 3600))
     )?;

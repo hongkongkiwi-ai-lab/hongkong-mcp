@@ -24,7 +24,7 @@ const CONTROL_POINTS: [(&str, &str, &str); 9] = [
 ];
 
 pub async fn borders(client: &Client) -> Result<BorderReport> {
-    let (residents, visitors) = tokio::try_join!(
+    let (residents, visitors) = futures::try_join!(
         client.get("immd-r", IMMD_R, Duration::from_secs(120)),
         client.get("immd-v", IMMD_V, Duration::from_secs(120))
     )?;

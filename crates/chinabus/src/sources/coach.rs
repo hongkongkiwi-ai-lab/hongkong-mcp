@@ -70,22 +70,19 @@ pub async fn trips(
     arrival: &str,
     date: NaiveDate,
 ) -> Result<Vec<CoachTrip>> {
-    let response = client
+    let date_str = date.to_string();
+    let body = client
         .http
-        .post(SCHEDULE)
-        .form(&[
-            ("dep_stn_id", departure),
-            ("arr_stn_id", arrival),
-            ("dep_date", &date.to_string()),
-        ])
-        .send()
+        .post_form(
+            SCHEDULE,
+            &[
+                ("dep_stn_id", departure),
+                ("arr_stn_id", arrival),
+                ("dep_date", &date_str),
+            ],
+        )
         .await
         .context("posting GoByBus schedule request")?;
-    let status = response.status();
-    let body = response.text().await?;
-    if !status.is_success() {
-        bail!("GoByBus schedule returned HTTP {status}");
-    }
     parse_trips(&body)
 }
 

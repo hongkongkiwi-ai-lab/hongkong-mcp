@@ -4,12 +4,79 @@
 //! Cargo feature. [`rail`] holds East Rail reference data.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{NaiveDate, Utc};
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
+
+/// Transport abstraction so the same cross-border API client runs on native
+/// (`reqwest`) and `wasm32-unknown-unknown` (Cloudflare Workers `Fetch`).
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(&self, url: &str) -> Result<String>;
+    async fn post_form(&self, url: &str, fields: &[(&str, &str)]) -> Result<String>;
+}
+
+#[cfg(feature = "native")]
+struct ReqwestBackend {
+    http: reqwest::Client,
+}
+
+#[cfg(feature = "native")]
+impl ReqwestBackend {
+    fn new() -> Result<Self> {
+        let builder = reqwest::Client::builder()
+            .user_agent(concat!(
+                "hongkong-chinabus-skill/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://github.com/hongkong-ai-labs/hongkong-chinabus-skill)"
+            ))
+            .timeout(Duration::from_secs(45));
+        let builder = crate::proxy::apply_proxy(builder)
+            .map_err(|err| anyhow::anyhow!("proxy configuration error: {err}"))?;
+        let http = builder.build()?;
+        Ok(Self { http })
+    }
+}
+
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(&self, url: &str) -> Result<String> {
+        let response = self
+            .http
+            .get(url)
+            .header("Accept-Language", "en")
+            .send()
+            .await
+            .with_context(|| format!("requesting {url}"))?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            bail!("{url} returned HTTP {status}");
+        }
+        Ok(body)
+    }
+
+    async fn post_form(&self, url: &str, fields: &[(&str, &str)]) -> Result<String> {
+        let response = self
+            .http
+            .post(url)
+            .form(fields)
+            .send()
+            .await
+            .with_context(|| format!("posting {url}"))?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            bail!("{url} returned HTTP {status}");
+        }
+        Ok(body)
+    }
+}
 
 /// One land boundary control point.
 #[derive(Debug, Clone, Serialize)]
@@ -109,56 +176,41 @@ pub struct HsrTimetable {
 /// Cached cross-border client.
 pub struct Client {
     // Read by the compiled-in source modules.
-    pub(crate) http: reqwest::Client,
-    cache: Mutex<HashMap<String, (Instant, String)>>,
+    pub(crate) http: Arc<dyn HttpBackend>,
+    cache: Mutex<HashMap<String, (DateTime<Utc>, String)>>,
 }
 
 impl Client {
-    pub fn new() -> Result<Self> {
-        let builder = reqwest::Client::builder()
-            .user_agent(concat!(
-                "hongkong-chinabus-skill/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/hongkong-ai-labs/hongkong-chinabus-skill)"
-            ))
-            .timeout(Duration::from_secs(45));
-        let builder = crate::proxy::apply_proxy(builder)
-            .map_err(|err| anyhow::anyhow!("proxy configuration error: {err}"))?;
-        let http = builder.build()?;
-        Ok(Self {
+    pub fn with_backend(http: Arc<dyn HttpBackend>) -> Self {
+        Self {
             http,
             cache: Mutex::new(HashMap::new()),
-        })
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_backend(Arc::new(ReqwestBackend::new()?)))
     }
 
     #[allow(dead_code)]
     pub(crate) async fn get(&self, key: &str, url: &str, ttl: Duration) -> Result<String> {
+        let now = Utc::now();
         if let Some((at, body)) = self
             .cache
             .lock()
             .expect("cross-border cache poisoned")
             .get(key)
             .cloned()
-            && at.elapsed() < ttl
+            && (now - at).to_std().is_ok_and(|elapsed| elapsed < ttl)
         {
             return Ok(body);
         }
-        let response = self
-            .http
-            .get(url)
-            .header("Accept-Language", "en")
-            .send()
-            .await
-            .with_context(|| format!("requesting {url}"))?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            bail!("{url} returned HTTP {status}");
-        }
+        let body = self.http.get_text(url).await?;
         self.cache
             .lock()
             .expect("cross-border cache poisoned")
-            .insert(key.to_string(), (Instant::now(), body.clone()));
+            .insert(key.to_string(), (Utc::now(), body.clone()));
         Ok(body)
     }
 

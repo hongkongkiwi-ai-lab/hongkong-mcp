@@ -1,16 +1,9 @@
 //! `hkchinabus` — Hong Kong cross-border coaches, ferries, rail and border queues.
 
-mod api;
-mod mcp;
-mod mcp_http;
-mod proxy;
-mod render;
-mod sources;
-mod update;
-
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
+use hongkong_chinabus_skill::{api, mcp, mcp_http, proxy, render, update};
 
 use api::{Client, CoachStation};
 

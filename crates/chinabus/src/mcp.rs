@@ -3,11 +3,13 @@
 use anyhow::Result;
 use chrono::NaiveDate;
 use serde_json::{Value, json};
+#[cfg(feature = "native")]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::api::{Client, today_hkt};
 use crate::render;
 
+#[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
