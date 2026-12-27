@@ -1,6 +1,17 @@
-# hongkong-chinabus-skill
+![Hong Kong  /  Transport · Border crossings](.github/readme.svg)
 
-Hong Kong cross-border travel in one Rust CLI and MCP server:
+# Hong Kong Cross-Border Travel
+
+**Compare land crossings before you leave Hong Kong. Narrow the queue report to Shenzhen Bay or check the coach board.**
+
+`hkchinabus` · Rust CLI and MCP server · [Install](#install) · [Usage](#usage) · [Data guide](#what-the-data-means) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkchinabus borders --point "Shenzhen Bay"
+hkchinabus coaches --from "China HK City"
+```
+
+Read the queue for your direction of travel and traveller category.
 
 - **Border queues** — live Immigration Department wait times at all nine land
   control points, split by residents and visitors, arrivals and departures.
@@ -19,7 +30,7 @@ official government feeds and GoByBus's public schedule endpoint.
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-chinabus-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-chinabus-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -27,17 +38,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-chinabus-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-chinabus-skill/main/scripts/install.sh | HKCHINABUS_REPO=hongkongkiwi-ai-lab/hongkong-chinabus-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-chinabus-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-chinabus-skill
 cd hongkong-chinabus-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-chinabus-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-chinabus-skill --locked
 # or: cargo build --release --locked   # target/release/hkchinabus
 ```
 
