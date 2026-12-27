@@ -1,22 +1,24 @@
-<div align="center">
+![Hong Kong  /  Aviation · Flight board](.github/readme.svg)
 
-# hkia
+# Hong Kong Airport
 
-**Live Hong Kong International Airport flight data in one binary.**
-
-[![CI](https://github.com/hongkong-ai-labs/hongkong-airport-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/hongkong-ai-labs/hongkong-airport-skill/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/hongkong-ai-labs/hongkong-airport-skill?style=flat-square&color=0e9488)](https://github.com/hongkong-ai-labs/hongkong-airport-skill/releases/latest)
+[![CI](https://github.com/hongkongkiwi-ai-lab/hongkong-airport-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/hongkongkiwi-ai-lab/hongkong-airport-skill/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hongkongkiwi-ai-lab/hongkong-airport-skill?style=flat-square&color=0e9488)](https://github.com/hongkongkiwi-ai-lab/hongkong-airport-skill/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-0e9488?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-0e9488?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%20%7C%20SSE-0e9488?style=flat-square)](https://modelcontextprotocol.io)
 
-</div>
+**Check the arrivals board at Hong Kong International Airport, then plan the trip to meet your passenger.**
 
-Live Hong Kong International Airport flight data from your terminal, your MCP
-client, or your agent.
+`hkia` · Rust CLI and MCP server · [Install](#install) · [Airport access](#airport-access) · [MCP](#mcp) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
 
-`hkia` reads the airport's public flight-information feed — the same feed behind
-the HKIA app and website — and turns it into:
+```sh
+hkia arrivals --limit 20
+```
+
+Look for the latest status before heading to the arrivals hall.
+
+## Flight information
+
+`hkia` uses the same public flight information feed as the HKIA app and website.
 
 - a Rust CLI with tables, JSON, CSV and colour
 - an MCP server over **stdio**, **streamable HTTP**, or **legacy SSE**
@@ -67,7 +69,7 @@ the `hkia` binary at runtime; `scripts/ensure-binary.sh` finds or installs it.
 Official skills CLI (Node.js 22.20+):
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-airport-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-airport-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -76,13 +78,13 @@ not maintained by this project):
 
 ```bash
 cargo install skills-cli --locked
-skills add hongkong-ai-labs/hongkong-airport-skill
+skills add hongkongkiwi-ai-lab/hongkong-airport-skill
 ```
 
 Manual install without either CLI:
 
 ```bash
-git clone --depth 1 https://github.com/hongkong-ai-labs/hongkong-airport-skill /tmp/hkia-skill
+git clone --depth 1 https://github.com/hongkongkiwi-ai-lab/hongkong-airport-skill /tmp/hkia-skill
 mkdir -p .agents/skills
 cp -R /tmp/hkia-skill .agents/skills/hongkong-airport-skill
 rm -rf .agents/skills/hongkong-airport-skill/.git
@@ -104,13 +106,13 @@ macOS (Intel or Apple silicon) and Linux (x86_64 or aarch64, static musl),
 checksum-verified into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-airport-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-airport-skill/main/scripts/install.sh | HKIA_REPO=hongkongkiwi-ai-lab/hongkong-airport-skill sh
 ```
 
 Or from a checkout:
 
 ```bash
-sh scripts/install.sh
+HKIA_REPO=hongkongkiwi-ai-lab/hongkong-airport-skill sh scripts/install.sh
 # override with HKIA_BIN_DIR, HKIA_VERSION or HKIA_FORCE_INSTALL=1
 ```
 
@@ -121,11 +123,11 @@ source build if a release asset is unavailable.
 ### From source
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-airport-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-airport-skill
 cd hongkong-airport-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-airport-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-airport-skill --locked
 # or: cargo build --release --locked   # target/release/hkia
 ```
 
