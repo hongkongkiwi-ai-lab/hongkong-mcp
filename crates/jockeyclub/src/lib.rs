@@ -9,4 +9,5 @@ pub mod model;
 pub mod proxy;
 pub mod queries;
 pub mod render;
+pub mod sources;
 pub mod watch;
