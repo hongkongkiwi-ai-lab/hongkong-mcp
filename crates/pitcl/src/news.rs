@@ -37,12 +37,15 @@ pub struct NewsClient {
 
 impl NewsClient {
     pub fn new(ttl: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .danger_accept_invalid_certs(true)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .context("building PITCL news client")?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .danger_accept_invalid_certs(true)
+                .timeout(Duration::from_secs(20)),
+        )
+        .map_err(anyhow::Error::msg)?
+        .build()
+        .context("building PITCL news client")?;
         Ok(Self {
             http,
             cache: ResponseCache::new(ttl),

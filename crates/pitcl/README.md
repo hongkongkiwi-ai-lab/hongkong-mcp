@@ -194,11 +194,12 @@ mawan data-info                      # effective and last-verified dates
 mawan update --check
 ```
 
-Global flags: `--json`, `--lang en|tc`, `--cache-ttl 30`, `--refresh`.
+Global flags: `--json`, `--lang en|tc`, `--cache-ttl 30`, `--refresh`,
+`--proxy <URL>`, `--no-proxy <LIST>`.
 `--refresh` bypasses the in-process cache for that run.
 
 MCP HTTP flags: `--transport http`, `--host 127.0.0.1`, `--port 8788`,
-`--path /mcp`, `--api-key` (or `MAWAN_MCP_API_KEY`).
+`--path /mcp`, `--api-key` (or `MCP_API_KEY` / `MAWAN_MCP_API_KEY`).
 
 `mawan route <code>` always requests the operator shape. With `--json`, each
 direction may include `shape` (the encoded polyline) and `geometry` (a GeoJSON
@@ -227,12 +228,40 @@ First 06:00  ·  Last 00:30
 ...
 ```
 
+## Proxy support
+
+All outbound HTTP requests (CLI, MCP stdio, and MCP HTTP) support HTTP, HTTPS,
+and SOCKS (`http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`,
+`socks4a://`, with optional `user:pass@host:port` credentials).
+
+Precedence (highest to lowest):
+
+1. Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>`
+2. `MCP_PROXY` (routes all schemes)
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+   `SOCKS_PROXY`, and `NO_PROXY` (case-insensitive; uppercase checked first)
+
+Set `MCP_PROXY_INSECURE=1` only when routing through a corporate TLS-intercepting
+proxy with a custom CA.
+
+If both `--proxy` and any proxy environment variable are set (or both
+`--no-proxy` and `NO_PROXY`/`no_proxy` are set), `mawan` prints a warning to
+`stderr` (never `stdout`, keeping MCP stdio JSON-RPC clean) listing the
+overridden variable names with any embedded credentials redacted as `***`.
+
+```bash
+mawan --proxy socks5h://127.0.0.1:1080 status
+mawan --proxy http://user:pass@proxy.example:8080 --no-proxy localhost,127.0.0.1 eta NR330
+MCP_PROXY=socks5h://127.0.0.1:1080 mawan mcp --transport http --port 8788
+```
+
 ## MCP server
 
 ```bash
 mawan mcp                          # stdio
 mawan mcp --transport http --port 8788
 mawan mcp --transport http --port 8788 --api-key "$SECRET"
+# or: MCP_API_KEY="$SECRET" mawan mcp --transport http
 # or: MAWAN_MCP_API_KEY="$SECRET" mawan mcp --transport http
 ```
 
@@ -281,8 +310,9 @@ or terminate TLS at a reverse proxy before exposing it.
 }
 ```
 
-The key comes from `--api-key`, `MAWAN_MCP_API_KEY` or `MAWAN_API_KEY`; the
-`--auth-token` spelling is accepted as an alias. An empty value disables auth.
+The key comes from `--api-key`, `MCP_API_KEY`, `MAWAN_MCP_API_KEY` or
+`MAWAN_API_KEY`; the `--auth-token` spelling is accepted as an alias. An empty
+value disables auth.
 
 Tools:
 
@@ -316,10 +346,13 @@ falls back to a source build.
 
 ### Docker and Apple container
 
+The multi-arch OCI `Dockerfile` (with `.dockerignore`) works with both Docker
+and Apple's `container` runtime (`linux/amd64` and `linux/arm64`).
+
 ```bash
 docker build -t mawan .
 docker run --rm mawan routes                       # CLI
-docker run --rm -p 8788:8788 -e MAWAN_MCP_API_KEY="$SECRET" \
+docker run --rm -p 8788:8788 -e MCP_API_KEY="$SECRET" \
   mawan mcp --transport http --host 0.0.0.0 --port 8788
 ```
 
@@ -334,9 +367,14 @@ docker run --rm -i mawan mcp
 
 ```bash
 container build -t mawan .
-container run --rm -p 8788:8788 -e MAWAN_MCP_API_KEY="$SECRET" \
+container run --rm mawan routes                    # CLI
+container run --rm -i mawan mcp                    # stdio MCP
+container run --rm -p 8788:8788 -e MCP_API_KEY="$SECRET" \
   mawan mcp --transport http --host 0.0.0.0 --port 8788
 ```
+
+Pass proxy settings into containers via `-e MCP_PROXY=...` (or `HTTP_PROXY` /
+`HTTPS_PROXY` / `SOCKS_PROXY` / `NO_PROXY`) or `--proxy` / `--no-proxy` flags.
 
 ### Cloudflare Worker + Container
 

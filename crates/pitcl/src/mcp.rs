@@ -47,7 +47,7 @@ pub struct McpArgs {
     /// Streamable HTTP endpoint path
     #[arg(long, default_value = "/mcp")]
     pub path: String,
-    /// Require this API key on HTTP requests (or set MAWAN_MCP_API_KEY)
+    /// Require this API key on HTTP requests (or set MCP_API_KEY / MAWAN_MCP_API_KEY)
     #[arg(long, alias = "auth-token")]
     pub api_key: Option<String>,
 }
@@ -124,6 +124,7 @@ async fn serve_http(args: McpArgs, service: Arc<Service>) -> Result<()> {
         key: args
             .api_key
             .clone()
+            .or_else(|| std::env::var("MCP_API_KEY").ok())
             .or_else(|| std::env::var("MAWAN_MCP_API_KEY").ok())
             .or_else(|| std::env::var("MAWAN_API_KEY").ok())
             .filter(|value| !value.trim().is_empty()),

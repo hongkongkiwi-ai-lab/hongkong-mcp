@@ -47,11 +47,14 @@ pub struct SocifClient {
 
 impl SocifClient {
     pub fn new(ttl: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(15))
-            .build()
-            .context("building HTTP client")?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(Duration::from_secs(15)),
+        )
+        .map_err(anyhow::Error::msg)?
+        .build()
+        .context("building HTTP client")?;
         Ok(Self {
             http,
             cache: Mutex::new(HashMap::new()),

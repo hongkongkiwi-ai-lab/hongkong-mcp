@@ -8,6 +8,7 @@ pub mod model;
 pub mod news;
 pub mod next;
 pub mod pitcl;
+pub mod proxy;
 pub mod render;
 pub mod service;
 pub mod socif;

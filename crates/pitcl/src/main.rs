@@ -36,6 +36,14 @@ struct Cli {
     #[arg(long, global = true)]
     refresh: bool,
 
+    /// Outbound HTTP/HTTPS/SOCKS proxy URL (overrides all proxy env vars)
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated hosts/domains that bypass the proxy (overrides NO_PROXY)
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -179,6 +187,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    ma_wan_bus::proxy::set_cli_overrides(cli.proxy.clone(), cli.no_proxy.clone());
     let lang = Lang::parse(&cli.lang)
         .ok_or_else(|| anyhow!("--lang must be en or tc (got '{}')", cli.lang))?;
 

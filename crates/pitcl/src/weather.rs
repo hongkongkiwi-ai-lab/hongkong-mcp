@@ -121,11 +121,14 @@ pub struct WeatherClient {
 
 impl WeatherClient {
     pub fn new(ttl: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .context("building weather client")?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(Duration::from_secs(20)),
+        )
+        .map_err(anyhow::Error::msg)?
+        .build()
+        .context("building weather client")?;
         Ok(Self {
             http,
             cache: ResponseCache::new(ttl),
