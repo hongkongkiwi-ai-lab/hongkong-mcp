@@ -304,6 +304,12 @@ enum Command {
         /// Bearer token / API key required by the HTTP transport (also MCP_API_KEY / HKJC_MCP_TOKEN)
         #[arg(long = "api-key", alias = "token", value_name = "KEY")]
         api_key: Option<String>,
+        /// Allow binding HTTP to a non-loopback address without an API key (also MCP_ALLOW_UNAUTHENTICATED=1)
+        #[arg(long = "allow-unauthenticated")]
+        allow_unauthenticated: bool,
+        /// Comma-separated additional allowed HTTP Origin values (also MCP_ALLOWED_ORIGINS)
+        #[arg(long = "allowed-origins", value_name = "ORIGINS")]
+        allowed_origins: Option<String>,
     },
 }
 
@@ -369,6 +375,8 @@ async fn main() -> Result<()> {
         host,
         port,
         api_key,
+        allow_unauthenticated,
+        allowed_origins,
     } = &cli.command
     {
         let address = if host.is_some() || port.is_some() {
@@ -387,7 +395,25 @@ async fn main() -> Result<()> {
                     .or_else(|| std::env::var("MCP_API_KEY").ok())
                     .or_else(|| std::env::var("HKJC_MCP_TOKEN").ok())
                     .filter(|value| !value.is_empty());
-                hkjc::mcp::serve_http(client, &address, token).await
+                let allow_unauthenticated = *allow_unauthenticated
+                    || std::env::var("MCP_ALLOW_UNAUTHENTICATED")
+                        .ok()
+                        .is_some_and(|value| hkjc::mcp::env_flag_truthy(&value));
+                let allowed_origins = allowed_origins
+                    .clone()
+                    .or_else(|| std::env::var("MCP_ALLOWED_ORIGINS").ok())
+                    .map(|raw| hkjc::mcp::parse_allowed_origins(&raw))
+                    .unwrap_or_default();
+                hkjc::mcp::serve_http_with_options(
+                    client,
+                    &address,
+                    hkjc::mcp::HttpOptions {
+                        token,
+                        allow_unauthenticated,
+                        allowed_origins,
+                    },
+                )
+                .await
             }
             None => hkjc::mcp::serve(client).await,
         };

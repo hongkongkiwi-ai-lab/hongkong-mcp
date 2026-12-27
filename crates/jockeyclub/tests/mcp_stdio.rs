@@ -124,6 +124,15 @@ fn cli_mcp_answers_tool_calls_without_panicking() {
     assert_eq!(tools.len(), 18);
     assert!(tools.iter().any(|tool| tool["name"] == "hk_race_meetings"));
     assert!(tools.iter().any(|tool| tool["name"] == "hk_race_standings"));
+    for tool in tools {
+        let ann = tool["annotations"]
+            .as_object()
+            .expect("tool annotations object");
+        assert_eq!(ann["readOnlyHint"], true);
+        assert_eq!(ann["destructiveHint"], false);
+        assert_eq!(ann["idempotentHint"], true);
+        assert!(ann["openWorldHint"].is_boolean());
+    }
 
     // Regression: this request used to panic inside the async runtime.
     server.send(&json!({
@@ -151,6 +160,24 @@ fn standalone_binary_still_serves() {
     server.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }));
     let ping = server.receive();
     assert_eq!(ping["id"], 2);
+    assert!(ping["result"].is_object());
+    server.finish();
+}
+
+#[test]
+fn stdio_rejects_oversized_line_and_continues() {
+    let mut server = Server::standalone();
+    initialize(&mut server);
+    let oversized = "x".repeat(hkjc::mcp::MAX_STDIO_LINE_BYTES + 128);
+    let stdin = server.stdin.as_mut().expect("stdin open");
+    writeln!(stdin, "{oversized}").expect("write oversized line");
+    stdin.flush().expect("flush oversized line");
+    let err = server.receive();
+    assert_eq!(err["error"]["code"], -32600);
+
+    server.send(&json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }));
+    let ping = server.receive();
+    assert_eq!(ping["id"], 9);
     assert!(ping["result"].is_object());
     server.finish();
 }

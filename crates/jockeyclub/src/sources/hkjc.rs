@@ -112,6 +112,7 @@ impl ReqwestBackend {
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-jockeyclub-skill)"
             ))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45));
         let http = crate::proxy::apply_proxy(builder)
             .map_err(|e| anyhow::anyhow!(e))?
@@ -218,15 +219,19 @@ impl<B: HttpBackend> HkjcClient<B> {
         }
     }
 
+    fn cache_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (i64, String)>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Drop every cached response, so the next call fetches fresh data.
     pub fn clear_cache(&self) {
-        self.cache.lock().expect("cache poisoned").clear();
+        self.cache_lock().clear();
     }
 
     async fn cached_text(&self, url: &str, ttl: Duration) -> Result<String> {
         let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         if ttl_ms > 0
-            && let Some((at, body)) = self.cache.lock().expect("cache poisoned").get(url).cloned()
+            && let Some((at, body)) = self.cache_lock().get(url).cloned()
             && now_millis().saturating_sub(at) < ttl_ms
         {
             return Ok(body);
@@ -236,9 +241,7 @@ impl<B: HttpBackend> HkjcClient<B> {
             .get_text(url, "text/html,application/xhtml+xml")
             .await?;
         if ttl_ms > 0 {
-            self.cache
-                .lock()
-                .expect("cache poisoned")
+            self.cache_lock()
                 .insert(url.to_string(), (now_millis(), body.clone()));
         }
         Ok(body)
@@ -254,12 +257,7 @@ impl<B: HttpBackend> HkjcClient<B> {
         let key = format!("gql:{operation}:{variables}");
         let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         if ttl_ms > 0
-            && let Some((at, body)) = self
-                .cache
-                .lock()
-                .expect("cache poisoned")
-                .get(&key)
-                .cloned()
+            && let Some((at, body)) = self.cache_lock().get(&key).cloned()
             && now_millis().saturating_sub(at) < ttl_ms
         {
             return decode::<T>(&body).context("decoding cached HKJC response");
@@ -275,10 +273,7 @@ impl<B: HttpBackend> HkjcClient<B> {
             .await?;
         let data = decode::<T>(&body).context("decoding the HKJC GraphQL response")?;
         if ttl_ms > 0 {
-            self.cache
-                .lock()
-                .expect("cache poisoned")
-                .insert(key, (now_millis(), body));
+            self.cache_lock().insert(key, (now_millis(), body));
         }
         Ok(data)
     }
@@ -370,12 +365,17 @@ impl<B: HttpBackend> HkjcClient<B> {
         venue: &str,
         race_no: i64,
     ) -> Result<RaceResultView> {
+        let venue = validate_identifier("venue", venue)?;
+        if race_no < 1 {
+            bail!("race number must be at least 1");
+        }
+        let venue_upper = venue.to_uppercase();
         let url = format!(
             "{RESULTS_PAGE}?RaceDate={:02}/{:02}/{:04}&Racecourse={}&RaceNo={race_no}",
             date.day(),
             date.month(),
             date.year(),
-            venue.to_uppercase()
+            percent_encode_component(&venue_upper)
         );
         let html = self.cached_text(&url, Duration::from_secs(3600)).await?;
         let parsed = parse_results_page(&html, race_no)?;
@@ -383,12 +383,12 @@ impl<B: HttpBackend> HkjcClient<B> {
             bail!(
                 "no result found for {} at {} race {race_no}; check the date is a race day and the venue is ST or HV",
                 date,
-                venue.to_uppercase()
+                venue_upper
             );
         }
         Ok(RaceResultView {
             date: date.to_string(),
-            venue: venue_name(&venue.to_uppercase()),
+            venue: venue_name(&venue_upper),
             race_no,
             ..parsed
         })
@@ -440,10 +440,17 @@ impl<B: HttpBackend> HkjcClient<B> {
         venue: Option<&str>,
     ) -> Result<StandingsView> {
         let kind = kind.to_lowercase();
-        let season = season.filter(|value| {
-            let normalized = value.trim().to_lowercase();
-            !normalized.is_empty() && normalized != "current"
-        });
+        let season = match season {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("current") {
+                    None
+                } else {
+                    Some(validate_season(trimmed)?)
+                }
+            }
+            None => None,
+        };
         let (operation, query) = match kind.as_str() {
             "jockey" | "jockeys" => ("rw_GetJockeyRanking", queries::JOCKEY_STANDINGS),
             "trainer" | "trainers" => ("rw_GetTrainerRanking", queries::TRAINER_STANDINGS),
@@ -668,15 +675,19 @@ impl<B: HttpBackend> HkjcClient<B> {
 
     /// Official jockey, trainer or horse profile page.
     pub async fn profile(&self, kind: ProfileKind, id: &str) -> Result<ProfileView> {
+        let id = validate_identifier("id", id)?;
+        let encoded_id = percent_encode_component(id);
         let source = match kind {
             ProfileKind::Jockey => format!(
-                "https://racing.hkjc.com/en-us/local/information/jockeyprofile?jockeyid={id}&Season=Current"
+                "https://racing.hkjc.com/en-us/local/information/jockeyprofile?jockeyid={encoded_id}&Season=Current"
             ),
             ProfileKind::Trainer => format!(
-                "https://racing.hkjc.com/en-us/local/information/trainerprofile?trainerid={id}&Season=Current"
+                "https://racing.hkjc.com/en-us/local/information/trainerprofile?trainerid={encoded_id}&Season=Current"
             ),
             ProfileKind::Horse => {
-                format!("https://racing.hkjc.com/en-us/local/information/horse?horseid={id}")
+                format!(
+                    "https://racing.hkjc.com/en-us/local/information/horse?horseid={encoded_id}"
+                )
             }
         };
         let html = self.cached_text(&source, Duration::from_secs(3600)).await?;
@@ -2479,6 +2490,53 @@ fn extract_replays(document: &Html) -> Vec<ReplayView> {
     replays
 }
 
+fn validate_identifier<'a>(field: &str, value: &'a str) -> Result<&'a str> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        bail!("invalid {field}: contains control characters");
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        bail!("invalid {field}: must be between 1 and 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        bail!("invalid {field}: contains disallowed characters");
+    }
+    Ok(trimmed)
+}
+
+fn validate_season(value: &str) -> Result<&str> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        bail!("invalid season: contains control characters");
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        bail!("invalid season: must be between 1 and 32 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-' || b == b'_')
+    {
+        bail!("invalid season: contains disallowed characters");
+    }
+    Ok(trimmed)
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2765,5 +2823,72 @@ mod tests {
                 .url
                 .starts_with("https://racing.hkjc.com/contentAsset/")
         );
+    }
+
+    #[test]
+    fn validates_identifiers_and_seasons() {
+        assert_eq!(validate_identifier("id", "PZ").unwrap(), "PZ");
+        assert_eq!(
+            validate_identifier("id", "HK_2023_J123").unwrap(),
+            "HK_2023_J123"
+        );
+        assert_eq!(validate_identifier("venue", "S1-S9").unwrap(), "S1-S9");
+        assert!(validate_identifier("id", "").is_err());
+        assert!(validate_identifier("id", "PZ&Season=evil").is_err());
+        assert!(validate_identifier("id", "../admin").is_err());
+        assert!(validate_identifier("id", "PZ#frag").is_err());
+        assert!(validate_identifier("id", "PZ\r\nX-Injected: 1").is_err());
+
+        assert_eq!(validate_season("25/26").unwrap(), "25/26");
+        assert_eq!(validate_season("2025-26").unwrap(), "2025-26");
+        assert!(validate_season("25/26&x=1").is_err());
+        assert!(validate_season("25/26\n").is_err());
+        assert_eq!(percent_encode_component("A&B=C/1"), "A%26B%3DC%2F1");
+    }
+
+    #[tokio::test]
+    async fn profile_and_results_reject_injection_payloads_before_network() {
+        let client = Client::new().unwrap();
+        assert!(
+            client
+                .profile(ProfileKind::Jockey, "PZ&evil=1")
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .profile(ProfileKind::Trainer, "../escape")
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .profile(ProfileKind::Horse, "HK_1?foo=bar")
+                .await
+                .is_err()
+        );
+        let date = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        assert!(client.race_results(date, "ST&RaceNo=2", 1).await.is_err());
+        assert!(client.race_results(date, "ST", 0).await.is_err());
+        assert!(
+            client
+                .standings("jockey", Some("25/26&bad=1"), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cache_lock_recovers_from_poisoning() {
+        let client = std::sync::Arc::new(Client::new().unwrap());
+        let cloned = std::sync::Arc::clone(&client);
+        let handle = std::thread::spawn(move || {
+            let mut guard = cloned.cache.lock().unwrap();
+            guard.insert("k".to_string(), (now_millis(), "v".to_string()));
+            panic!("poison cache mutex");
+        });
+        assert!(handle.join().is_err());
+        client.clear_cache();
+        assert!(client.cache_lock().is_empty());
     }
 }

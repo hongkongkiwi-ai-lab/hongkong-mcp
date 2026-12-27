@@ -37,11 +37,38 @@ fn change_line(changes: &[String], language: Language) -> String {
     }
 }
 
+fn build_notify_client() -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30));
+    crate::proxy::apply_proxy(builder)
+        .map_err(|e| anyhow::anyhow!(e))?
+        .build()
+        .map_err(Into::into)
+}
+
+fn parse_telegram_target(target: &str) -> Result<(&str, &str)> {
+    let (token, chat) = target
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("--telegram must be BOT_TOKEN:CHAT_ID"))?;
+    let token = token.trim();
+    let chat = chat.trim();
+    if token.is_empty()
+        || chat.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+    {
+        anyhow::bail!(
+            "invalid --telegram BOT_TOKEN:CHAT_ID; token may only contain ASCII letters, digits, ':', '-', and '_'"
+        );
+    }
+    Ok((token, chat))
+}
+
 async fn notify(options: &WatchOptions, text: &str) -> Result<()> {
     if let Some(url) = &options.webhook {
-        let client = crate::proxy::apply_proxy(reqwest::Client::builder())
-            .map_err(|e| anyhow::anyhow!(e))?
-            .build()?;
+        let client = build_notify_client()?;
         client
             .post(url)
             .json(&serde_json::json!({ "text": text, "source": "hkjc" }))
@@ -52,13 +79,9 @@ async fn notify(options: &WatchOptions, text: &str) -> Result<()> {
             .with_context(|| format!("webhook {url} rejected the notification"))?;
     }
     if let Some(target) = &options.telegram {
-        let (token, chat) = target
-            .rsplit_once(':')
-            .ok_or_else(|| anyhow::anyhow!("--telegram must be BOT_TOKEN:CHAT_ID"))?;
+        let (token, chat) = parse_telegram_target(target)?;
         let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-        let client = crate::proxy::apply_proxy(reqwest::Client::builder())
-            .map_err(|e| anyhow::anyhow!(e))?
-            .build()?;
+        let client = build_notify_client()?;
         client
             .post(&url)
             .json(&serde_json::json!({
@@ -201,4 +224,23 @@ pub async fn run(client: &Client, options: WatchOptions) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(options.interval.max(5))).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telegram_target_validates_token() {
+        assert_eq!(
+            parse_telegram_target("123456:ABC-def_123:99999").unwrap(),
+            ("123456:ABC-def_123", "99999")
+        );
+        assert!(parse_telegram_target("123:../evil/path:999").is_err());
+        assert!(parse_telegram_target("123:tok?x=1:999").is_err());
+        assert!(parse_telegram_target("123:tok#frag:999").is_err());
+        assert!(parse_telegram_target("missing_colon").is_err());
+        assert!(parse_telegram_target(":999").is_err());
+        assert!(parse_telegram_target("123:tok:").is_err());
+    }
 }

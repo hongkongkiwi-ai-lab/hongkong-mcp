@@ -213,3 +213,156 @@ fn standalone_mcp_http_supports_host_port_and_api_key() {
     assert_eq!(ok.status, 200);
     assert_eq!(ok.json()["id"], 1);
 }
+
+impl Server {
+    fn raw_request(&self, raw: &str) -> Response {
+        let mut stream = TcpStream::connect(&self.address).expect("connect to MCP HTTP server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("read timeout");
+        stream
+            .write_all(raw.as_bytes())
+            .expect("write raw HTTP request");
+        stream.flush().expect("flush raw HTTP request");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .expect("read HTTP response");
+        Response::parse(&response)
+    }
+
+    fn spawn_with_args(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hkjc-mcp"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn standalone HTTP MCP server");
+        let stderr = child.stderr.take().expect("server stderr");
+        let mut line = String::new();
+        BufReader::new(stderr)
+            .read_line(&mut line)
+            .expect("read server address");
+        let address = line
+            .trim()
+            .strip_prefix("hkjc MCP server listening on http://")
+            .and_then(|rest| rest.strip_suffix("/mcp"))
+            .unwrap_or_else(|| panic!("unexpected server line: {line:?}"))
+            .to_string();
+        Self { child, address }
+    }
+}
+
+#[test]
+fn http_hardening_origin_host_protocol_and_smuggling_checks() {
+    let server = Server::spawn_with_args(&[
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--api-key",
+        "test-key",
+        "--allowed-origins",
+        "https://trusted.example.com",
+    ]);
+
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+
+    // Reject Origin bypasses with 403.
+    for bad_origin in [
+        "http://evil.example.com",
+        "http://localhost@evil.example.com",
+        "http://localhost/evil",
+    ] {
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-key\r\nOrigin: {bad_origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+            server.address,
+            ping.len()
+        );
+        let resp = server.raw_request(&raw);
+        assert_eq!(resp.status, 403, "origin {bad_origin} should be rejected");
+    }
+
+    // Allow explicitly configured origin and case-insensitive Bearer.
+    let raw = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: bearer test-key\r\nOrigin: https://trusted.example.com\r\nMCP-Protocol-Version: 2025-03-26\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+        server.address,
+        ping.len()
+    );
+    let resp = server.raw_request(&raw);
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json()["id"], 1);
+
+    // Reject unsupported MCP-Protocol-Version.
+    let raw = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-key\r\nMCP-Protocol-Version: 1999-01-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+        server.address,
+        ping.len()
+    );
+    let resp = server.raw_request(&raw);
+    assert_eq!(resp.status, 400);
+
+    // Reject foreign Host header on loopback bind (DNS rebinding guard).
+    let raw = "GET /health HTTP/1.1\r\nHost: attacker.example.com\r\nConnection: close\r\n\r\n";
+    let resp = server.raw_request(raw);
+    assert_eq!(resp.status, 403);
+
+    // Reject duplicate Content-Length and Transfer-Encoding.
+    let raw = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+        server.address,
+        ping.len(),
+        ping.len()
+    );
+    let resp = server.raw_request(&raw);
+    assert_eq!(resp.status, 400);
+
+    let raw = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-key\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        server.address
+    );
+    let resp = server.raw_request(&raw);
+    assert_eq!(resp.status, 400);
+}
+
+#[test]
+fn non_loopback_bind_requires_api_key_unless_explicitly_opted_in() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hkjc-mcp"))
+        .args(["--host", "0.0.0.0", "--port", "0"])
+        .env_remove("MCP_API_KEY")
+        .env_remove("HKJC_MCP_TOKEN")
+        .env_remove("MCP_ALLOW_UNAUTHENTICATED")
+        .output()
+        .expect("run hkjc-mcp on 0.0.0.0");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to expose"),
+        "expected auth guard error, got: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn http_server_shuts_down_gracefully_on_sigterm() {
+    let mut server = Server::spawn_with_args(&["--host", "127.0.0.1", "--port", "0"]);
+    let pid = server.child.id().to_string();
+    let status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = server.child.try_wait().expect("poll server exit") {
+            assert!(exit.success(), "expected clean exit on SIGTERM, got {exit}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server did not exit within 5s after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

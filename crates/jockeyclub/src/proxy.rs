@@ -257,6 +257,9 @@ impl ProxyConfig {
         }
 
         if self.insecure_tls {
+            eprintln!(
+                "Warning: MCP_PROXY_INSECURE is enabled; TLS certificate verification is disabled."
+            );
             builder = builder.danger_accept_invalid_certs(true);
         }
 
