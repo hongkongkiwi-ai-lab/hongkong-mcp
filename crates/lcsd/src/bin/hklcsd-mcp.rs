@@ -5,29 +5,29 @@
 //! release tag without starting a server.
 
 use anyhow::Result;
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "hklcsd-mcp",
+    version,
+    about = "An MCP server for Hong Kong LCSD beaches, pools, parks and leisure facilities",
+    long_about = "An MCP server for Hong Kong LCSD beaches, pools, parks and leisure facilities.\n\n\
+                  With no arguments it speaks MCP over stdio.\n\
+                  Use `hklcsd mcp --host <HOST> --port <PORT>` (or `--bind <ADDRESS>`) for the streamable HTTP transport."
+)]
+struct Cli {
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://). Overrides HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY/MCP_PROXY.
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated host/domain bypass list. Overrides NO_PROXY/no_proxy.
+    #[arg(long, value_name = "LIST")]
+    no_proxy: Option<String>,
+}
 
 fn main() -> Result<()> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match arguments.first().map(String::as_str) {
-        Some("--version" | "-V") => {
-            println!("{} {}", hklcsd::mcp::SERVER_NAME, env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Some("--help" | "-h") => {
-            println!(
-                "hklcsd-mcp {}\n\nAn MCP server for Hong Kong LCSD beaches, pools, parks and \
-                 leisure\nfacilities. With no arguments it speaks MCP over stdio.\n\n\
-                 Use `hklcsd mcp --bind ADDRESS` for the streamable HTTP transport.",
-                env!("CARGO_PKG_VERSION")
-            );
-            return Ok(());
-        }
-        Some(other) => {
-            anyhow::bail!("unexpected argument `{other}`; hklcsd-mcp takes no arguments");
-        }
-        None => {}
-    }
-
+    let cli = Cli::parse();
+    hklcsd::proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     let client = hklcsd::api::Client::new()?;
     hklcsd::mcp::serve_blocking(client)
 }

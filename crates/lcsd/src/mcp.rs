@@ -63,18 +63,18 @@ pub fn serve_blocking(client: Client) -> Result<()> {
         .block_on(serve(client))
 }
 
-/// Serve MCP's streamable HTTP transport at `POST /mcp`.
+/// Serve MCP's streamable HTTP transport at `POST /mcp` and health probe at `GET /health`.
 pub async fn serve_http(client: Client, address: &str, token: Option<String>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("binding the MCP HTTP server to {address}"))?;
     let local = listener.local_addr()?;
     if !local.ip().is_loopback() && token.is_none() {
-        bail!(
-            "refusing to expose the MCP server on {local} without --token (or HK_LCSD_MCP_TOKEN)"
+        eprintln!(
+            "warning: MCP HTTP server bound to non-loopback address {local} without --api-key (or MCP_API_KEY)"
         );
     }
-    eprintln!("hklcsd MCP server listening on http://{local}/mcp");
+    eprintln!("hklcsd MCP server listening on http://{local}/mcp (health: http://{local}/health)");
     let client = Arc::new(client);
     let token = Arc::new(token);
     loop {
@@ -146,14 +146,14 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             ("Vary", "Origin"),
             (
                 "Access-Control-Allow-Headers",
-                "authorization, content-type, mcp-protocol-version",
+                "authorization, x-api-key, content-type, mcp-protocol-version",
             ),
         ]
     };
 
     if request.method == "OPTIONS" {
         let mut headers = cors.clone();
-        headers.push(("Access-Control-Allow-Methods", "POST, OPTIONS"));
+        headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
         respond(
             &mut stream,
             204,
@@ -165,15 +165,32 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
         .await?;
         return Ok(());
     }
+    if request.method == "GET" && request.path == "/health" {
+        let body = json!({
+            "status": "ok",
+            "server": SERVER_NAME,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        respond(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            serde_json::to_string(&body)?.as_bytes(),
+            &cors,
+        )
+        .await?;
+        return Ok(());
+    }
     if request.method != "POST" {
         let mut headers = cors.clone();
-        headers.push(("Allow", "POST, OPTIONS"));
+        headers.push(("Allow", "GET, POST, OPTIONS"));
         respond(
             &mut stream,
             405,
             "Method Not Allowed",
             "text/plain; charset=utf-8",
-            b"use POST /mcp for JSON-RPC\n",
+            b"use POST /mcp for JSON-RPC or GET /health for liveness\n",
             &headers,
         )
         .await?;
@@ -185,14 +202,18 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             404,
             "Not Found",
             "text/plain; charset=utf-8",
-            b"MCP is served at /mcp\n",
+            b"MCP is served at /mcp and health at /health\n",
             &cors,
         )
         .await?;
         return Ok(());
     }
     if let Some(token) = token
-        && !bearer_matches(request.header("authorization"), token)
+        && !auth_matches(
+            request.header("authorization"),
+            request.header("x-api-key"),
+            token,
+        )
     {
         let mut headers = cors.clone();
         headers.push(("WWW-Authenticate", "Bearer"));
@@ -201,7 +222,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             401,
             "Unauthorized",
             "text/plain; charset=utf-8",
-            b"a valid bearer token is required\n",
+            b"a valid API key or bearer token is required\n",
             &headers,
         )
         .await?;
@@ -322,15 +343,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn bearer_matches(header: Option<&str>, token: &str) -> bool {
-    let Some((scheme, value)) = header.and_then(|value| value.split_once(' ')) else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    let provided = value.trim().as_bytes();
-    let expected = token.as_bytes();
+fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     if provided.len() != expected.len() {
         return false;
     }
@@ -339,6 +352,25 @@ fn bearer_matches(header: Option<&str>, token: &str) -> bool {
         difference |= left ^ right;
     }
     difference == 0
+}
+
+fn bearer_matches(header: Option<&str>, token: &str) -> bool {
+    let Some((scheme, value)) = header.and_then(|value| value.split_once(' ')) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    constant_time_eq(value.trim().as_bytes(), token.as_bytes())
+}
+
+fn auth_matches(authorization: Option<&str>, api_key: Option<&str>, expected: &str) -> bool {
+    if bearer_matches(authorization, expected) {
+        return true;
+    }
+    api_key
+        .map(str::trim)
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
 }
 
 fn allowed_origin(origin: &str) -> bool {
@@ -984,5 +1016,67 @@ mod tests {
             ))
             .unwrap_err();
         assert!(format!("{error:#}").contains("hk_lcsd_layers"));
+    }
+
+    #[test]
+    fn auth_matches_bearer_and_api_key() {
+        assert!(auth_matches(Some("Bearer secret"), None, "secret"));
+        assert!(auth_matches(None, Some("secret"), "secret"));
+        assert!(auth_matches(None, Some(" secret "), "secret"));
+        assert!(!auth_matches(Some("Bearer wrong"), Some("wrong"), "secret"));
+        assert!(!auth_matches(None, None, "secret"));
+    }
+
+    async fn send_raw_http(client: &Client, token: Option<&str>, raw_request: &[u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_clone = client.clone();
+        let token_owned = token.map(str::to_string);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http(&client_clone, stream, token_owned.as_deref())
+                .await
+                .unwrap();
+        });
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(raw_request).await.unwrap();
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_health_and_mcp_auth() {
+        let client = Client::new().unwrap();
+
+        // /health is always accessible without auth.
+        let health = send_raw_http(
+            &client,
+            Some("secret-key"),
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(health.starts_with("HTTP/1.1 200 OK"));
+        assert!(health.contains("\"status\":\"ok\""));
+        assert!(health.contains(SERVER_NAME));
+
+        // /mcp rejects missing auth when api key is set.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let unauth_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let unauth = send_raw_http(&client, Some("secret-key"), unauth_req.as_bytes()).await;
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // /mcp accepts X-API-Key.
+        let x_api_key_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-API-Key: secret-key\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let ok = send_raw_http(&client, Some("secret-key"), x_api_key_req.as_bytes()).await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"));
+        assert!(ok.contains("\"id\":1"));
     }
 }

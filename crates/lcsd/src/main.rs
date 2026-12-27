@@ -20,6 +20,12 @@ use hklcsd::render;
                   the official LCSD, EPD and data.gov.hk endpoints."
 )]
 struct Cli {
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://). Overrides HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY/MCP_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated host/domain bypass list. Overrides NO_PROXY/no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -193,10 +199,19 @@ enum Command {
     },
     /// Run the MCP server.
     Mcp {
-        /// Serve streamable HTTP on this address instead of stdio.
+        /// Serve streamable HTTP on this address (e.g. 127.0.0.1:8791) instead of stdio.
         #[arg(long)]
         bind: Option<String>,
-        /// Require this bearer token on HTTP requests.
+        /// Serve streamable HTTP on this host (e.g. 127.0.0.1 or 0.0.0.0).
+        #[arg(long, env = "HK_LCSD_MCP_HOST")]
+        host: Option<String>,
+        /// Serve streamable HTTP on this port (defaults to 8791 when --host is set).
+        #[arg(long, env = "HK_LCSD_MCP_PORT")]
+        port: Option<u16>,
+        /// Require this API key on HTTP requests (Authorization: Bearer or X-API-Key).
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
+        /// Legacy alias for --api-key (env: HK_LCSD_MCP_TOKEN).
         #[arg(long, env = "HK_LCSD_MCP_TOKEN")]
         token: Option<String>,
     },
@@ -266,11 +281,29 @@ fn parse_sport(raw: &str) -> Result<String, String> {
     }
 }
 
+fn resolve_mcp_bind(bind: Option<&str>, host: Option<&str>, port: Option<u16>) -> Option<String> {
+    if let Some(address) = bind.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(address.to_string());
+    }
+    let host = host.map(str::trim).filter(|s| !s.is_empty());
+    if host.is_none() && port.is_none() {
+        return None;
+    }
+    let host = host.unwrap_or("127.0.0.1");
+    let port = port.unwrap_or(8791);
+    if host.contains(':') && !host.starts_with('[') {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
+}
+
 fn main() -> Result<()> {
     // The runtime is built here, at the top level, and only for the commands that
     // need it. `mcp` builds its own: constructing one inside an async context makes
     // the server panic with "Cannot start a runtime from within a runtime".
     let cli = Cli::parse();
+    hklcsd::proxy::set_cli_overrides(cli.proxy.clone(), cli.no_proxy.clone());
 
     // Commands that need no network are answered before any client is built.
     match &cli.command {
@@ -289,13 +322,25 @@ fn main() -> Result<()> {
             clap_mangen::Man::new(command).render(&mut std::io::stdout())?;
             return Ok(());
         }
-        Command::Mcp { bind, token } => {
+        Command::Mcp {
+            bind,
+            host,
+            port,
+            api_key,
+            token,
+        } => {
             let client = Client::new()?;
-            return match bind {
+            let auth = api_key
+                .as_deref()
+                .or(token.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return match resolve_mcp_bind(bind.as_deref(), host.as_deref(), *port) {
                 Some(address) => tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()?
-                    .block_on(hklcsd::mcp::serve_http(client, address, token.clone())),
+                    .block_on(hklcsd::mcp::serve_http(client, &address, auth)),
                 None => hklcsd::mcp::serve_blocking(client),
             };
         }

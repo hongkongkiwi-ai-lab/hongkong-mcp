@@ -62,12 +62,14 @@ impl Client {
     /// user agent at the WAF. Without both, `pools` fails with "invalid HTTP
     /// header parsed".
     pub fn new() -> Result<Self> {
-        let http = HttpClient::builder()
+        let builder = HttpClient::builder()
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(30))
             .gzip(true)
             .http1_allow_obsolete_multiline_headers_in_responses(true)
-            .http1_ignore_invalid_headers_in_responses(true)
+            .http1_ignore_invalid_headers_in_responses(true);
+        let http = crate::proxy::apply_proxy(builder)
+            .map_err(|error| anyhow::anyhow!("configuring HTTP proxy: {error}"))?
             .build()
             .context("building the HTTP client")?;
         Ok(Self { http })

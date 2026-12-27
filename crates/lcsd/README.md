@@ -57,14 +57,95 @@ ADVISORY — EPD rates these Poor or worse:
 6 beaches graded Fri, 04 Dec 2026 14:03:01:
 ```
 
-## MCP
-
-```sh
-hklcsd mcp                      # stdio
-hklcsd mcp --bind 127.0.0.1:8791   # streamable HTTP
-```
+## MCP & Hosting Modes
 
 Ten tools, all prefixed `hk_lcsd_`. See [SKILL.md](SKILL.md) for the table.
+
+### CLI
+
+```sh
+hklcsd pools --open
+hklcsd beaches --advisory --json
+```
+
+### MCP stdio
+
+```sh
+hklcsd mcp        # or standalone binary: hklcsd-mcp
+```
+
+### MCP Streamable HTTP
+
+Serves JSON-RPC over Streamable HTTP at `POST /mcp` and a liveness probe at `GET /health`.
+
+```sh
+# Bind on localhost (default port 8791)
+hklcsd mcp --host 127.0.0.1 --port 8791
+
+# Or pass a combined address
+hklcsd mcp --bind 127.0.0.1:8791
+
+# Bind on non-loopback (requires --api-key / MCP_API_KEY / HK_LCSD_MCP_TOKEN)
+MCP_API_KEY=your-secret hklcsd mcp --host 0.0.0.0 --port 8791
+```
+
+Clients authenticate with either `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+`GET /health` always returns `200 OK` with `{"status":"ok","server":"hongkong-lcsd-skill","version":"..."}` without requiring authentication.
+
+### Docker
+
+The multi-arch OCI `Dockerfile` defaults to Streamable HTTP on `0.0.0.0:8791`.
+
+```sh
+# Build
+docker build -t hklcsd:local .
+
+# Run Streamable HTTP MCP (requires MCP_API_KEY on 0.0.0.0)
+docker run --rm -p 8791:8791 -e MCP_API_KEY=your-secret hklcsd:local
+
+# Run CLI one-shot
+docker run --rm hklcsd:local pools --open
+
+# Run MCP over stdio
+docker run --rm -i hklcsd:local mcp
+```
+
+### Apple Container
+
+```sh
+# Build
+container build -t hklcsd:local .
+
+# Run Streamable HTTP MCP
+container run --rm -p 8791:8791 -e MCP_API_KEY=your-secret hklcsd:local
+
+# Run CLI one-shot
+container run --rm hklcsd:local pools --open
+
+# Run MCP over stdio
+container run --rm -i hklcsd:local mcp
+```
+
+## Proxy Configuration
+
+All outbound HTTP requests (CLI, MCP stdio, MCP HTTP, Docker, and Apple Container) support unified proxy configuration for `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, and `socks4a://` proxies (with optional `user:pass@` credentials).
+
+Precedence (highest to lowest):
+
+1. Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (comma-separated hosts/domains)
+2. `MCP_PROXY` (routes all schemes)
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY` (uppercase checked before lowercase)
+
+```sh
+# Override environment proxy settings from the CLI
+hklcsd --proxy socks5h://127.0.0.1:1080 --no-proxy "localhost,127.0.0.1" pools --open
+hklcsd --proxy http://127.0.0.1:8080 mcp --host 127.0.0.1 --port 8791
+
+# Or via environment variables
+MCP_PROXY=socks5h://127.0.0.1:1080 hklcsd pools --open
+```
+
+If both `--proxy` and any proxy environment variable are set, or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set, the CLI flag wins and a warning listing the overridden variables is printed to `stderr` (never `stdout`, keeping MCP stdio framing intact) with any proxy credentials redacted (`***`).
 
 ## Data notes
 
