@@ -1,16 +1,24 @@
-# hkevents
+![Hong Kong  /  Culture · What’s on](.github/readme.svg)
 
-Hong Kong LCSD cultural programmes as a Rust CLI and MCP server.
+# Hong Kong Events
 
-Reads the official, keyless LCSD Cultural Programmes dataset: programme
-details, exact performance dates and venue names.
+**Find a performance this week or look for a concert at the Hong Kong Cultural Centre.**
+
+`hkevents` · Rust CLI and MCP server · [Install](#install) · [CLI](#cli) · [MCP](#mcp) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkevents list --days 7 --limit 10
+hkevents list --venue "Cultural Centre" --query concert
+```
+
+`hkevents` gets programme details, performance dates and venue names from the official LCSD Cultural Programmes dataset. No API key is required.
 
 ## Install
 
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-events-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-events-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -18,17 +26,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-events-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-events-skill/main/scripts/install.sh | HKEVENTS_REPO=hongkongkiwi-ai-lab/hongkong-events-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-events-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-events-skill
 cd hongkong-events-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-events-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-events-skill --locked
 # or: cargo build --release --locked   # target/release/hkevents
 ```
 
