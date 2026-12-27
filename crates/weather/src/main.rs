@@ -4,6 +4,7 @@ mod api;
 mod mcp;
 mod proxy;
 mod render;
+mod sources;
 
 use std::time::Duration;
 
