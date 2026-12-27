@@ -1,8 +1,17 @@
-# hkrestaurant
+![Hong Kong  /  Dining · Restaurant finder](.github/readme.svg)
 
-Hong Kong restaurant lookup as a Rust CLI and MCP server.
+# Hong Kong Restaurants
 
-Three sources:
+**Search OpenRice for sushi, look up a restaurant licence or see who delivers to your location.**
+
+`hkrestaurant` · Rust CLI and MCP server · [Install](#install) · [CLI](#cli) · [Limits](#limits) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkrestaurant openrice sushi --limit 5
+hkrestaurant licences --district "Yau Tsim" --kind General
+```
+
+These are independent searches. Match the name and address before associating a listing with a licence.
 
 - **FEHD** — official licensed-restaurant list (name, address, district,
   licence type and expiry)
@@ -18,7 +27,7 @@ merchant API. This project does not scrape the app.
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-restaurant-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-restaurant-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -26,17 +35,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-restaurant-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-restaurant-skill/main/scripts/install.sh | HKRESTAURANT_REPO=hongkongkiwi-ai-lab/hongkong-restaurant-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-restaurant-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-restaurant-skill
 cd hongkong-restaurant-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-restaurant-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-restaurant-skill --locked
 # or: cargo build --release --locked   # target/release/hkrestaurant
 ```
 
