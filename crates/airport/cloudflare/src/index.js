@@ -22,9 +22,9 @@ export class HkiaContainer extends DurableObject {
 
     const url = new URL(request.url);
     url.protocol = "http:";
-    url.host = "container";
+    url.host = `127.0.0.1:${PORT}`;
     const forwarded = new Request(url, request);
-    forwarded.headers.delete("host");
+    forwarded.headers.set("host", `127.0.0.1:${PORT}`);
     return this.ctx.container.getTcpPort(PORT).fetch(forwarded);
   }
 
@@ -44,6 +44,12 @@ export class HkiaContainer extends DurableObject {
           ...(this.env.HKIA_MCP_API_KEY
             ? { HKIA_MCP_API_KEY: this.env.HKIA_MCP_API_KEY }
             : {}),
+          ...(this.env.MCP_ALLOW_UNAUTHENTICATED
+            ? { MCP_ALLOW_UNAUTHENTICATED: this.env.MCP_ALLOW_UNAUTHENTICATED }
+            : {}),
+          ...(this.env.MCP_ALLOWED_ORIGINS
+            ? { MCP_ALLOWED_ORIGINS: this.env.MCP_ALLOWED_ORIGINS }
+            : {}),
         },
       });
     }
@@ -54,7 +60,7 @@ export class HkiaContainer extends DurableObject {
     const port = container.getTcpPort(PORT);
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
-        const response = await port.fetch("http://container/health", {
+        const response = await port.fetch(`http://127.0.0.1:${PORT}/health`, {
           signal: AbortSignal.timeout(1000),
         });
         await response.body?.cancel();
@@ -95,7 +101,6 @@ export default {
         transport: "streamable-http",
         endpoint: "/mcp",
         health: "/health",
-        auth: env.HKIA_MCP_API_KEY ? "api-key" : "none",
       });
     }
     return new Response("Not found", { status: 404 });

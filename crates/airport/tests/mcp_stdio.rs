@@ -129,6 +129,26 @@ fn answers_initialize_tools_list_and_unknown_tool() {
         tools.iter().any(|tool| tool["name"] == "list_flights"),
         "list_flights is missing from tools/list"
     );
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or("<unnamed>");
+        let annotations = &tool["annotations"];
+        assert!(
+            annotations["readOnlyHint"].is_boolean(),
+            "tool {name} missing readOnlyHint: {tool}"
+        );
+        assert!(
+            annotations["destructiveHint"].is_boolean(),
+            "tool {name} missing destructiveHint: {tool}"
+        );
+        assert!(
+            annotations["idempotentHint"].is_boolean(),
+            "tool {name} missing idempotentHint: {tool}"
+        );
+        assert!(
+            annotations["openWorldHint"].is_boolean(),
+            "tool {name} missing openWorldHint: {tool}"
+        );
+    }
 
     server.send(&json!({
         "jsonrpc": "2.0",
@@ -149,4 +169,34 @@ fn answers_initialize_tools_list_and_unknown_tool() {
     assert!(ping["result"].is_object());
 
     server.finish();
+}
+
+#[test]
+fn refuses_non_loopback_http_bind_without_api_key() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hkia"))
+        .args([
+            "mcp",
+            "--transport",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+        ])
+        .env_remove("MCP_API_KEY")
+        .env_remove("HKIA_MCP_API_KEY")
+        .env_remove("HKIA_API_KEY")
+        .env_remove("HKIA_AUTH_TOKEN")
+        .env_remove("MCP_ALLOW_UNAUTHENTICATED")
+        .output()
+        .expect("run hkia mcp");
+    assert!(
+        !output.status.success(),
+        "expected non-loopback bind without API key to fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("non-loopback") && stderr.contains("--allow-unauthenticated"),
+        "unexpected stderr: {stderr}"
+    );
 }

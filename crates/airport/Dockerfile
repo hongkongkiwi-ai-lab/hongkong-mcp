@@ -25,5 +25,7 @@ USER hkia
 EXPOSE 8787
 ENTRYPOINT ["hkia"]
 # Default to the HTTP MCP server for containers and the Cloudflare Worker.
+# Non-loopback binds require HKIA_MCP_API_KEY / MCP_API_KEY unless
+# --allow-unauthenticated or MCP_ALLOW_UNAUTHENTICATED=1 is explicitly set.
 # Override the command for CLI use, e.g. `docker run --rm hkia departures`.
 CMD ["mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8787"]

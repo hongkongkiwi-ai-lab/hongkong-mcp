@@ -50,6 +50,7 @@ impl WeatherClient {
             .unwrap_or_else(|| DEFAULT_WEATHER_URL.to_string());
         let http = crate::proxy::apply_proxy(
             reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(10))
                 .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION"))),
         )
@@ -72,7 +73,7 @@ impl WeatherClient {
         if let Some((fetched_at, cached)) = self
             .cache
             .lock()
-            .expect("weather cache lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(hko_lang)
             .cloned()
             && fetched_at.elapsed() < Duration::from_secs(300)
@@ -104,7 +105,7 @@ impl WeatherClient {
         let warnings = parse_warnings(&value);
         self.cache
             .lock()
-            .expect("weather cache lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(hko_lang.to_string(), (Instant::now(), warnings.clone()));
         Ok(warnings)
     }

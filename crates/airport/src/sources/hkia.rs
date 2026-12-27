@@ -642,6 +642,7 @@ impl Client {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let http = crate::proxy::apply_proxy(
             reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(25))
                 .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION"))),
         )
@@ -692,7 +693,7 @@ impl Client {
             && let Some((fetched_at, cached)) = self
                 .cache
                 .lock()
-                .expect("cache lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&key)
                 .cloned()
             && fetched_at.elapsed() < self.ttl
@@ -738,7 +739,7 @@ impl Client {
         if !self.ttl.is_zero() {
             self.cache
                 .lock()
-                .expect("cache lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key, (Instant::now(), board.clone()));
         }
         Ok(board)

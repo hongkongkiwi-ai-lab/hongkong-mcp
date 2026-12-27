@@ -254,6 +254,12 @@ impl ProxyConfig {
         }
 
         if self.insecure_tls {
+            static INSECURE_WARNED: OnceLock<()> = OnceLock::new();
+            INSECURE_WARNED.get_or_init(|| {
+                eprintln!(
+                    "Warning: MCP_PROXY_INSECURE is enabled; TLS certificate verification is disabled for outbound HTTP requests."
+                );
+            });
             builder = builder.danger_accept_invalid_certs(true);
         }
 

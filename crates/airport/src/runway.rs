@@ -73,11 +73,14 @@ pub struct RunwayStatus {
 }
 
 pub async fn fetch() -> Result<RunwayStatus> {
-    let http =
-        crate::proxy::apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(20)))
-            .map_err(|error| anyhow::anyhow!(error))?
-            .build()
-            .context("building the airport weather HTTP client")?;
+    let http = crate::proxy::apply_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20)),
+    )
+    .map_err(|error| anyhow::anyhow!(error))?
+    .build()
+    .context("building the airport weather HTTP client")?;
     match fetch_atis(&http, Utc::now()).await {
         Ok(status) => Ok(status),
         Err(atis_error) => wind_only(&http, atis_error).await,

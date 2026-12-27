@@ -88,7 +88,10 @@ impl Store {
     }
 
     fn initialise(&self) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         connection.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS flight_state (
@@ -146,7 +149,10 @@ impl Store {
         let Some(board_date) = flights.first().map(|flight| flight.date.clone()) else {
             return Ok(Vec::new());
         };
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = connection.transaction()?;
 
         let mut previous: HashMap<String, (String, Flight)> = HashMap::new();
@@ -293,7 +299,10 @@ impl Store {
         board_date: Option<&str>,
         limit: usize,
     ) -> Result<Vec<StoredEvent>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut statement = connection.prepare(
             "SELECT id, observed_at, kind, flight_number, board_date, direction,
                     scheduled_at, status, state, delay_minutes, gate, terminal,
@@ -323,7 +332,10 @@ impl Store {
         include_first_seen: bool,
         limit: usize,
     ) -> Result<Vec<StoredEvent>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut statement = connection.prepare(
             "SELECT id, observed_at, kind, flight_number, board_date, direction,
                     scheduled_at, status, state, delay_minutes, gate, terminal,
@@ -346,7 +358,10 @@ impl Store {
     }
 
     pub fn should_notify(&self, alert_key: &str, fingerprint: &str) -> Result<bool> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing: Option<String> = connection
             .query_row(
                 "SELECT fingerprint FROM alert_state WHERE alert_key = ?1",
@@ -363,7 +378,10 @@ impl Store {
         fingerprint: &str,
         notified_at: &str,
     ) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         connection.execute(
             "INSERT INTO alert_state (alert_key, fingerprint, notified_at)
              VALUES (?1, ?2, ?3)
@@ -377,7 +395,10 @@ impl Store {
 
     #[cfg(test)]
     pub fn event_count(&self) -> Result<usize> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let count: i64 =
             connection.query_row("SELECT COUNT(*) FROM flight_events", [], |row| row.get(0))?;
         Ok(count as usize)
@@ -385,7 +406,10 @@ impl Store {
 
     /// Remember the runway in use, returning true when it differs from the last row.
     pub fn record_runway(&self, observed_at: &str, arrival: &str, departure: &str) -> Result<bool> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous: Option<(String, String)> = connection
             .query_row(
                 "SELECT arrival, departure FROM runway_changes ORDER BY id DESC LIMIT 1",
@@ -410,7 +434,10 @@ impl Store {
 
     /// Locally observed runway switches, oldest first.
     pub fn runway_history(&self, limit: usize) -> Result<Vec<RunwayChange>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let limit = if limit == 0 { i64::MAX } else { limit as i64 };
         let mut statement = connection.prepare(
             "SELECT observed_at, arrival, departure FROM runway_changes ORDER BY id DESC LIMIT ?1",
@@ -461,7 +488,10 @@ impl Store {
     }
 
     pub fn prune(&self, keep_days: i64) -> Result<usize> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cutoff = (api::hk_now() - chrono::Duration::days(keep_days))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
         let removed = connection.execute(

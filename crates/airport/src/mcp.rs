@@ -1,17 +1,17 @@
 //! MCP server exposing HKIA flight data over stdio, streamable HTTP, and legacy SSE.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -37,7 +37,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use tower_http::cors::CorsLayer;
 
 use crate::access;
 use crate::api::{
@@ -48,6 +47,10 @@ use crate::runway;
 use crate::store::{Store, StoredEvent};
 use crate::watchlist::Config;
 use crate::weather::WeatherClient;
+
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SSE_SESSIONS: usize = 128;
+const MAX_SUBSCRIPTIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum McpTransport {
@@ -73,6 +76,12 @@ pub struct McpArgs {
     /// Require this API key on HTTP/SSE routes (alias: --api-key).
     #[arg(long, alias = "api-key")]
     pub auth_token: Option<String>,
+    /// Explicitly allow binding HTTP/SSE to a non-loopback address without an API key.
+    #[arg(long)]
+    pub allow_unauthenticated: bool,
+    /// Comma-separated list of additional allowed Origin values for HTTP/SSE requests.
+    #[arg(long, value_delimiter = ',')]
+    pub allowed_origins: Vec<String>,
     /// Maximum HTTP/SSE requests per minute; 0 disables. Default 240.
     #[arg(long, default_value_t = 240)]
     pub rate_limit: u32,
@@ -84,28 +93,243 @@ struct AuthConfig {
 }
 
 #[derive(Clone)]
+struct OriginConfig {
+    allowed: Arc<HashSet<String>>,
+}
+
+#[derive(Clone)]
 struct RateConfig {
     limit: u32,
     window: Arc<Mutex<(Instant, u32)>>,
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn resolve_api_key(cli_token: Option<&str>) -> Option<String> {
+    cli_token
+        .map(str::to_string)
+        .or_else(|| std::env::var("MCP_API_KEY").ok())
+        .or_else(|| std::env::var("HKIA_MCP_API_KEY").ok())
+        .or_else(|| std::env::var("HKIA_API_KEY").ok())
+        .or_else(|| std::env::var("HKIA_AUTH_TOKEN").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn ensure_bind_auth_policy(
+    host: &str,
+    has_api_key: bool,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    if is_loopback_host(host) || has_api_key {
+        return Ok(());
+    }
+    if allow_unauthenticated {
+        eprintln!(
+            "warning: binding MCP server to non-loopback host '{host}' without API key authentication (--allow-unauthenticated / MCP_ALLOW_UNAUTHENTICATED)"
+        );
+        return Ok(());
+    }
+    bail!(
+        "refusing to bind MCP server to non-loopback host '{host}' without an API key; set --api-key / MCP_API_KEY / HKIA_MCP_API_KEY, bind to 127.0.0.1, or pass --allow-unauthenticated (MCP_ALLOW_UNAUTHENTICATED=1) to opt in"
+    )
+}
+
+fn normalize_origin(origin: &str) -> Option<String> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return None,
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(origin.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    )
+}
+
+fn build_origin_config(cli_origins: &[String], env_origins: Option<&str>) -> OriginConfig {
+    let mut allowed = HashSet::new();
+    for raw in cli_origins
+        .iter()
+        .map(String::as_str)
+        .chain(env_origins.into_iter().flat_map(|value| value.split(',')))
+    {
+        if let Some(normalized) = normalize_origin(raw) {
+            allowed.insert(normalized);
+        }
+    }
+    OriginConfig {
+        allowed: Arc::new(allowed),
+    }
+}
+
+impl OriginConfig {
+    fn is_allowed(&self, origin: &str) -> bool {
+        if is_loopback_origin(origin) {
+            return true;
+        }
+        normalize_origin(origin).is_some_and(|normalized| self.allowed.contains(&normalized))
+    }
+
+    fn allowed_hosts(&self) -> Vec<String> {
+        self.allowed
+            .iter()
+            .filter_map(|origin| reqwest::Url::parse(origin).ok())
+            .filter_map(|url| url.host_str().map(str::to_string))
+            .collect()
+    }
+}
+
+async fn enforce_body_limit(request: Request, next: Next) -> Response {
+    if let Some(len) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        && len > MAX_HTTP_BODY_BYTES
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    }
+    let (parts, body) = request.into_parts();
+    match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
+        Ok(bytes) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+        Err(_) => (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
+    }
+}
+
+async fn validate_origin(
+    State(config): State<OriginConfig>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let origin_header = request.headers().get(header::ORIGIN).cloned();
+    let Some(raw_origin) = origin_header else {
+        return next.run(request).await;
+    };
+    let Ok(origin_str) = raw_origin.to_str() else {
+        return (StatusCode::FORBIDDEN, "invalid Origin header").into_response();
+    };
+    if !config.is_allowed(origin_str) {
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
+
+    if request.method() == Method::OPTIONS {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        let headers = response.headers_mut();
+        if let Ok(value) = HeaderValue::from_str(origin_str) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        }
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+            ),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Mcp-Session-Id"),
+        );
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(origin_str) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Mcp-Session-Id"),
+    );
+    response
+}
+
+fn extract_bearer_token(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    let scheme = trimmed.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = trimmed.get(6..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
 }
 
 async fn require_auth(State(config): State<AuthConfig>, request: Request, next: Next) -> Response {
     let Some(expected) = config.key.as_deref() else {
         return next.run(request).await;
     };
-    if request.method() == axum::http::Method::OPTIONS {
+    if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
     let authorized = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(extract_bearer_token)
         .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
         || request
             .headers()
             .get("x-api-key")
             .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()));
     if authorized {
         next.run(request).await
@@ -135,7 +359,10 @@ async fn rate_limit(State(config): State<RateConfig>, request: Request, next: Ne
         return next.run(request).await;
     }
     let allowed = {
-        let mut window = config.window.lock().expect("rate limit lock poisoned");
+        let mut window = config
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if window.0.elapsed() >= Duration::from_secs(60) {
             window.0 = Instant::now();
             window.1 = 0;
@@ -156,6 +383,31 @@ async fn rate_limit(State(config): State<RateConfig>, request: Request, next: Ne
             .into_response();
     }
     next.run(request).await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 pub async fn run(
@@ -195,31 +447,33 @@ async fn serve_http(
         bail!("--path must start with '/'");
     }
     let auth = AuthConfig {
-        key: args
-            .auth_token
-            .clone()
-            .or_else(|| std::env::var("MCP_API_KEY").ok())
-            .or_else(|| std::env::var("HKIA_MCP_API_KEY").ok())
-            .or_else(|| std::env::var("HKIA_API_KEY").ok())
-            .or_else(|| std::env::var("HKIA_AUTH_TOKEN").ok())
-            .filter(|value| !value.trim().is_empty()),
+        key: resolve_api_key(args.auth_token.as_deref()),
     };
+    let allow_unauthenticated =
+        args.allow_unauthenticated || env_truthy("MCP_ALLOW_UNAUTHENTICATED");
+    ensure_bind_auth_policy(&args.host, auth.key.is_some(), allow_unauthenticated)?;
     if auth.key.is_some() {
         eprintln!("hkia MCP: API-key authentication enabled");
     }
+    let origins = build_origin_config(
+        &args.allowed_origins,
+        std::env::var("MCP_ALLOWED_ORIGINS").ok().as_deref(),
+    );
     let rate = RateConfig {
         limit: args.rate_limit,
         window: Arc::new(Mutex::new((Instant::now(), 0))),
     };
     let cancellation = CancellationToken::new();
+    let mut allowed_hosts = vec![
+        args.host.clone(),
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "[::1]".to_string(),
+    ];
+    allowed_hosts.extend(origins.allowed_hosts());
     let config = StreamableHttpServerConfig::default()
         .with_cancellation_token(cancellation.child_token())
-        .with_allowed_hosts([
-            args.host.clone(),
-            "localhost".to_string(),
-            "127.0.0.1".to_string(),
-            "0.0.0.0".to_string(),
-        ]);
+        .with_allowed_hosts(allowed_hosts);
 
     let service = StreamableHttpService::new(
         {
@@ -247,7 +501,9 @@ async fn serve_http(
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(protected)
-        .layer(CorsLayer::permissive());
+        .layer(middleware::from_fn(enforce_body_limit))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(origins, validate_origin));
 
     let address: SocketAddr = format!("{}:{}", args.host, args.port)
         .parse()
@@ -261,7 +517,7 @@ async fn serve_http(
     let shutdown_token = cancellation.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             shutdown_token.cancel();
         })
         .await?;
@@ -281,9 +537,11 @@ struct SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(&self.id);
-        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.remove(&self.id);
     }
 }
 
@@ -294,6 +552,19 @@ async fn serve_sse(
     config_path: Option<PathBuf>,
     keep_days: i64,
 ) -> Result<()> {
+    let auth = AuthConfig {
+        key: resolve_api_key(args.auth_token.as_deref()),
+    };
+    let allow_unauthenticated =
+        args.allow_unauthenticated || env_truthy("MCP_ALLOW_UNAUTHENTICATED");
+    ensure_bind_auth_policy(&args.host, auth.key.is_some(), allow_unauthenticated)?;
+    if auth.key.is_some() {
+        eprintln!("hkia MCP: API-key authentication enabled");
+    }
+    let origins = build_origin_config(
+        &args.allowed_origins,
+        std::env::var("MCP_ALLOWED_ORIGINS").ok().as_deref(),
+    );
     let state = SseState {
         server: HkiaServer::new(
             client,
@@ -302,16 +573,6 @@ async fn serve_sse(
             keep_days,
         )?,
         sessions: Arc::new(Mutex::new(HashMap::new())),
-    };
-    let auth = AuthConfig {
-        key: args
-            .auth_token
-            .clone()
-            .or_else(|| std::env::var("MCP_API_KEY").ok())
-            .or_else(|| std::env::var("HKIA_MCP_API_KEY").ok())
-            .or_else(|| std::env::var("HKIA_API_KEY").ok())
-            .or_else(|| std::env::var("HKIA_AUTH_TOKEN").ok())
-            .filter(|value| !value.trim().is_empty()),
     };
     let rate = RateConfig {
         limit: args.rate_limit,
@@ -325,7 +586,9 @@ async fn serve_sse(
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(protected)
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(enforce_body_limit))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(origins, validate_origin))
         .with_state(state);
 
     let address: SocketAddr = format!("{}:{}", args.host, args.port)
@@ -335,21 +598,28 @@ async fn serve_sse(
     eprintln!("hkia MCP server (SSE) listening on http://{address}/sse");
 
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
 }
 
-async fn sse_handler(
-    State(state): State<SseState>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+async fn sse_handler(State(state): State<SseState>) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     let (out_tx, out_rx) = channel::<ServerJsonRpcMessage>(64);
     let (in_tx, in_rx) = channel::<ClientJsonRpcMessage>(64);
 
-    if let Ok(mut sessions) = state.sessions.lock() {
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sessions.len() >= MAX_SSE_SESSIONS {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many active SSE sessions",
+            )
+                .into_response();
+        }
         sessions.insert(id.clone(), in_tx);
     }
 
@@ -390,6 +660,7 @@ async fn sse_handler(
         futures::stream::once(async move { Ok::<Event, Infallible>(endpoint) }).chain(messages),
     )
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(25)))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -409,8 +680,9 @@ async fn sse_post(
     let sender = state
         .sessions
         .lock()
-        .ok()
-        .and_then(|sessions| sessions.get(&query.session_id).cloned());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&query.session_id)
+        .cloned();
     let Some(mut sender) = sender else {
         return StatusCode::NOT_FOUND;
     };
@@ -748,7 +1020,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "List live Hong Kong International Airport (HKG) departures or arrivals for a date, with scheduled time, estimated/actual time, delay in minutes, terminal, gate/stand, check-in aisle or baggage belt, and cancellation status."
+        description = "List live Hong Kong International Airport (HKG) departures or arrivals for a date, with scheduled time, estimated/actual time, delay in minutes, terminal, gate/stand, check-in aisle or baggage belt, and cancellation status.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn list_flights(
         &self,
@@ -792,7 +1070,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Look up a specific HKG flight by number (e.g. CX251) across departures and arrivals, including codeshare numbers, with live status, delay, gate and baggage information."
+        description = "Look up a specific HKG flight by number (e.g. CX251) across departures and arrivals, including codeshare numbers, with live status, delay, gate and baggage information.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn search_flight(
         &self,
@@ -823,7 +1107,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get HKG flights that are currently delayed beyond a threshold, including computed delay minutes, scheduled and latest times, gate, terminal and baggage belt."
+        description = "Get HKG flights that are currently delayed beyond a threshold, including computed delay minutes, scheduled and latest times, gate, terminal and baggage belt.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_delays(
         &self,
@@ -856,7 +1146,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get real-time disruption alerts for HKG: cancellations and delays, with severity, route, latest times, gate and baggage belt, plus the live Airport Express delay flag and the runway in use. Use this for airport-wide disruption questions."
+        description = "Get real-time disruption alerts for HKG: cancellations and delays, with severity, route, latest times, gate and baggage belt, plus the live Airport Express delay flag and the runway in use. Use this for airport-wide disruption questions.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_alerts(
         &self,
@@ -922,7 +1218,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Compute on-time performance for HKG: totals, cancellations, delayed counts, average and maximum delay, on-time percentage, and per-hour breakdown."
+        description = "Compute on-time performance for HKG: totals, cancellations, delayed counts, average and maximum delay, on-time percentage, and per-hour breakdown.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_stats(
         &self,
@@ -946,7 +1248,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get disruptions filtered to the user's local watchlist (flights, airports or airlines), with optional Hong Kong Observatory weather context."
+        description = "Get disruptions filtered to the user's local watchlist (flights, airports or airlines), with optional Hong Kong Observatory weather context.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_watchlist_alerts(
         &self,
@@ -1001,7 +1309,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get the locally observed status/gate/baggage timeline for a flight. Call this after alerts, watch, or a previous history read has stored observations; the first call establishes a baseline."
+        description = "Get the locally observed status/gate/baggage timeline for a flight. Call this after alerts, watch, or a previous history read has stored observations; the first call establishes a baseline.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_flight_history(
         &self,
@@ -1061,7 +1375,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Compute HKG on-time performance over a historical date range (up to 91 days back), with daily, airline, route, hour and weekday breakdowns."
+        description = "Compute HKG on-time performance over a historical date range (up to 91 days back), with daily, airline, route, hour and weekday breakdowns.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_historical_stats(
         &self,
@@ -1094,7 +1414,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Long-poll for new recorded HKG flight changes. Returns when an event newer than `after` appears or the timeout expires. Use the returned timestamp as the next `after` value."
+        description = "Long-poll for new recorded HKG flight changes. Returns when an event newer than `after` appears or the timeout expires. Use the returned timestamp as the next `after` value.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn wait_for_changes(
         &self,
@@ -1176,7 +1502,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get current Hong Kong Observatory weather warnings as operational context for airport disruption questions."
+        description = "Get current Hong Kong Observatory weather warnings as operational context for airport disruption questions.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_weather(
         &self,
@@ -1191,7 +1523,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get the runway in use at HKG from the official CAD ATIS, with the current airport wind and computed head/tailwind and crosswind for the arrival runway. Use for questions about which direction aircraft are landing or departing from, or aircraft noise near the airport."
+        description = "Get the runway in use at HKG from the official CAD ATIS, with the current airport wind and computed head/tailwind and crosswind for the arrival runway. Use for questions about which direction aircraft are landing or departing from, or aircraft noise near the airport.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_runway_status(&self) -> Result<String, ErrorData> {
         let status = runway::fetch().await.map_err(mcp_error)?;
@@ -1205,7 +1543,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get the runway switches observed locally while `hkia watch` was running, oldest first, with the arrival/departure runway pair and when each was seen. `limit` keeps the most recent N (default 20); `daily` groups them by local date with switch counts and first/last runway. This is a local observation log, not an official record; use get_runway_status for the runway in use now."
+        description = "Get the runway switches observed locally while `hkia watch` was running, oldest first, with the arrival/departure runway pair and when each was seen. `limit` keeps the most recent N (default 20); `daily` groups them by local date with switch counts and first/last runway. This is a local observation log, not an official record; use get_runway_status for the runway in use now.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_runway_history(
         &self,
@@ -1223,7 +1567,13 @@ impl HkiaServer {
     }
 
     #[tool(
-        description = "Get airport access for HKG: live Airport Express trains and delay status, dated MTR in-town check-in hours for an airline, dated HKIA A-route bus windows and fares with live operator ETAs for a single route, or the latest Airport Express departure for a flight (mode=trip with time, station, date, airline, buffer_minutes). Check-in, fare and bus facts carry checked_on and source fields; they are reference data, not live availability."
+        description = "Get airport access for HKG: live Airport Express trains and delay status, dated MTR in-town check-in hours for an airline, dated HKIA A-route bus windows and fares with live operator ETAs for a single route, or the latest Airport Express departure for a flight (mode=trip with time, station, date, airline, buffer_minutes). Check-in, fare and bus facts carry checked_on and source fields; they are reference data, not live availability.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_airport_access(
         &self,
@@ -1493,6 +1843,20 @@ impl ServerHandler for HkiaServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<(), ErrorData> {
         self.resource_text(&request.uri).await?;
+        {
+            let mut subscriptions = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subscriptions.retain(|_, handle| !handle.is_finished());
+            if !subscriptions.contains_key(&request.uri) && subscriptions.len() >= MAX_SUBSCRIPTIONS
+            {
+                return Err(ErrorData::invalid_params(
+                    format!("maximum concurrent subscriptions ({MAX_SUBSCRIPTIONS}) reached"),
+                    None,
+                ));
+            }
+        }
         let uri = request.uri.clone();
         let peer = context.peer.clone();
         let server = self.clone();
@@ -1516,9 +1880,19 @@ impl ServerHandler for HkiaServer {
                 previous = text;
             }
         });
-        if let Ok(mut subscriptions) = self.subscriptions.lock()
-            && let Some(old) = subscriptions.insert(request.uri, handle)
-        {
+        let mut subscriptions = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscriptions.retain(|_, h| !h.is_finished());
+        if !subscriptions.contains_key(&request.uri) && subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            handle.abort();
+            return Err(ErrorData::invalid_params(
+                format!("maximum concurrent subscriptions ({MAX_SUBSCRIPTIONS}) reached"),
+                None,
+            ));
+        }
+        if let Some(old) = subscriptions.insert(request.uri, handle) {
             old.abort();
         }
         Ok(())
@@ -1530,9 +1904,11 @@ impl ServerHandler for HkiaServer {
         request: UnsubscribeRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<(), ErrorData> {
-        if let Ok(mut subscriptions) = self.subscriptions.lock()
-            && let Some(handle) = subscriptions.remove(&request.uri)
-        {
+        let mut subscriptions = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = subscriptions.remove(&request.uri) {
             handle.abort();
         }
         Ok(())
@@ -1541,7 +1917,7 @@ impl ServerHandler for HkiaServer {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use super::*;
 
     #[test]
     fn compares_api_keys_without_early_exit() {
@@ -1549,5 +1925,120 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
         assert!(!constant_time_eq(b"", b"secret"));
+    }
+
+    #[test]
+    fn parses_case_insensitive_bearer_and_trims() {
+        assert_eq!(extract_bearer_token("Bearer secret"), Some("secret"));
+        assert_eq!(extract_bearer_token("bearer   secret  "), Some("secret"));
+        assert_eq!(extract_bearer_token("BEARER\tsecret"), Some("secret"));
+        assert_eq!(extract_bearer_token("Bearer "), None);
+        assert_eq!(extract_bearer_token("Basic abc"), None);
+        assert_eq!(extract_bearer_token("Bearersecret"), None);
+    }
+
+    #[test]
+    fn enforces_non_loopback_bind_auth_policy() {
+        assert!(ensure_bind_auth_policy("127.0.0.1", false, false).is_ok());
+        assert!(ensure_bind_auth_policy("::1", false, false).is_ok());
+        assert!(ensure_bind_auth_policy("localhost", false, false).is_ok());
+        assert!(ensure_bind_auth_policy("0.0.0.0", false, false).is_err());
+        assert!(ensure_bind_auth_policy("::", false, false).is_err());
+        assert!(ensure_bind_auth_policy("192.168.1.5", false, false).is_err());
+        assert!(ensure_bind_auth_policy("0.0.0.0", true, false).is_ok());
+        assert!(ensure_bind_auth_policy("0.0.0.0", false, true).is_ok());
+    }
+
+    #[test]
+    fn validates_strict_origins() {
+        let origins = build_origin_config(
+            &["https://app.example.com".to_string()],
+            Some("https://admin.example.com:8443"),
+        );
+        assert!(origins.is_allowed("http://localhost"));
+        assert!(origins.is_allowed("http://localhost:3000"));
+        assert!(origins.is_allowed("http://127.0.0.1:8787"));
+        assert!(origins.is_allowed("http://[::1]:5173"));
+        assert!(origins.is_allowed("https://app.example.com"));
+        assert!(origins.is_allowed("https://admin.example.com:8443"));
+        assert!(!origins.is_allowed("https://evil.example.com"));
+        assert!(!origins.is_allowed("http://localhost.evil.com"));
+        assert!(!origins.is_allowed("http://127.0.0.1.evil.com"));
+        assert!(!origins.is_allowed("null"));
+        assert!(!origins.is_allowed("file:///etc/passwd"));
+        assert!(!origins.is_allowed("https://app.example.com/path"));
+    }
+
+    #[tokio::test]
+    async fn origin_and_auth_middleware_enforce_security() {
+        let origins = build_origin_config(&["https://allowed.example".to_string()], None);
+        let auth = AuthConfig {
+            key: Some("top-secret".to_string()),
+        };
+        let app = Router::new()
+            .route("/mcp", post(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(auth, require_auth))
+            .layer(middleware::from_fn(enforce_body_limit))
+            .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(origins, validate_origin));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+
+        // Foreign Origin rejected with 403 even on OPTIONS or with valid key.
+        let resp = client
+            .post(&url)
+            .header("Origin", "https://evil.example")
+            .header("Authorization", "Bearer top-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+
+        // Missing auth rejected with 401 when Origin is absent.
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Case-insensitive bearer with whitespace accepted.
+        let resp = client
+            .post(&url)
+            .header("Origin", "https://allowed.example")
+            .header("Authorization", "bearer   top-secret  ")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example")
+        );
+
+        // Oversized body (> 2 MiB) rejected with 413.
+        // Send headers via raw TCP so the client can read the early 413 response
+        // without racing against writing 2 MiB into a closed loopback socket.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer top-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp).await.unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 413"),
+            "expected 413 response, got: {raw_resp}"
+        );
+
+        server.abort();
     }
 }

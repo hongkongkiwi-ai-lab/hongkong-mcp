@@ -964,6 +964,9 @@ async fn run_alerts(cli: &Cli, args: &AlertArgs) -> Result<()> {
         None => None,
     };
     let webhook = args.webhook.clone().or(config.notify.webhook.clone());
+    if let Some(url) = webhook.as_deref() {
+        notify::validate_webhook_url(url)?;
+    }
     let desktop = args.notify || config.notify.desktop;
     let mut notified = 0usize;
 
@@ -1095,6 +1098,9 @@ async fn run_watch(cli: &Cli, args: &WatchArgs) -> Result<()> {
         print!("{}", runway::history_summary_line(&history));
     }
     let webhook = args.webhook.clone().or(config.notify.webhook.clone());
+    if let Some(url) = webhook.as_deref() {
+        notify::validate_webhook_url(url)?;
+    }
     let desktop = args.notify || config.notify.desktop;
     let mut baseline_taken = false;
     let interval = Duration::from_secs(args.interval.max(5));
@@ -1469,6 +1475,7 @@ fn run_watchlist(cli: &Cli, args: &WatchlistArgs) -> Result<()> {
                 config.watchlist.include_cancelled = Some(include_cancelled);
             }
             if let Some(webhook) = &values.webhook {
+                notify::validate_webhook_url(webhook)?;
                 config.notify.webhook = Some(webhook.clone());
             }
             if let Some(desktop) = values.desktop {

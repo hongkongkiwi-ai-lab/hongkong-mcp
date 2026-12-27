@@ -756,6 +756,7 @@ impl AccessClient {
     pub fn new(ttl: Duration) -> Result<Self> {
         let http = crate::proxy::apply_proxy(
             reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(20))
                 .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION"))),
         )
@@ -776,7 +777,7 @@ impl AccessClient {
             && let Some((fetched_at, cached)) = self
                 .ael_cache
                 .lock()
-                .expect("access cache lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&key)
                 .cloned()
             && fetched_at.elapsed() < self.ttl
@@ -807,7 +808,7 @@ impl AccessClient {
         if !self.ttl.is_zero() {
             self.ael_cache
                 .lock()
-                .expect("access cache lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key, (Instant::now(), parsed.clone()));
         }
         Ok(parsed)
@@ -876,7 +877,7 @@ impl AccessClient {
             && let Some((fetched_at, cached)) = self
                 .bus_cache
                 .lock()
-                .expect("access cache lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&key)
                 .cloned()
             && fetched_at.elapsed() < self.ttl
@@ -887,7 +888,7 @@ impl AccessClient {
         if !self.ttl.is_zero() {
             self.bus_cache
                 .lock()
-                .expect("access cache lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key, (Instant::now(), live.clone()));
         }
         live
