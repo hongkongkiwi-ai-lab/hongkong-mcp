@@ -2,11 +2,15 @@
 
 use anyhow::{Context, Result};
 
-use crate::api::{Client, OpenRiceRestaurant};
+use crate::api::{ApiClient, HttpBackend, OpenRiceRestaurant};
 
 const URL: &str = "https://www.openrice.com/api/pois";
 
-pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<OpenRiceRestaurant>> {
+pub async fn search<H: HttpBackend>(
+    client: &ApiClient<H>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<OpenRiceRestaurant>> {
     let want = limit.clamp(1, 150);
     let mut out = Vec::new();
     let mut page = 1;
@@ -15,9 +19,7 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Op
             "{URL}?uiLang=en&uiCity=hongkong&page={page}&sortBy=Default&what={}",
             percent_encode(query)
         );
-        let body = client
-            .get_text(&url, &url, std::time::Duration::from_secs(300))
-            .await?;
+        let body = client.get_text(&url, &url, 300).await?;
         let value: serde_json::Value =
             serde_json::from_str(&body).context("decoding OpenRice search")?;
         let results = value

@@ -4,14 +4,20 @@
 //! feature. OpenRice and Foodpanda are undocumented consumer endpoints, not
 //! partner APIs; they remain subject to each platform's terms.
 
+#[cfg(feature = "native")]
 use std::collections::HashMap;
+#[cfg(feature = "native")]
 use std::sync::Mutex;
+#[cfg(feature = "native")]
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+#[cfg(feature = "native")]
+use anyhow::{Context, bail};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+pub const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 /// One FEHD licensed restaurant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,13 +73,27 @@ pub struct FoodpandaRestaurant {
     pub url: String,
 }
 
-/// Cached restaurant client.
-pub struct Client {
+/// Pluggable HTTP backend so the core domain logic runs on both native (`reqwest`) and `wasm32` (`worker::Fetch`).
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(
+        &self,
+        key: &str,
+        url: &str,
+        ttl_secs: u64,
+        headers: &[(&str, &str)],
+    ) -> Result<String>;
+}
+
+/// Native `reqwest` HTTP backend with optional in-memory TTL caching.
+#[cfg(feature = "native")]
+pub struct ReqwestBackend {
     http: reqwest::Client,
     cache: Mutex<HashMap<String, (Instant, String)>>,
 }
 
-impl Client {
+#[cfg(feature = "native")]
+impl ReqwestBackend {
     pub fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(BROWSER_AGENT)
@@ -85,21 +105,19 @@ impl Client {
             cache: Mutex::new(HashMap::new()),
         })
     }
+}
 
-    // Used by the compiled-in source modules.
-    #[allow(dead_code)]
-    pub(crate) async fn get_text(&self, key: &str, url: &str, ttl: Duration) -> Result<String> {
-        self.get_text_with(key, url, ttl, &[]).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn get_text_with(
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(
         &self,
         key: &str,
         url: &str,
-        ttl: Duration,
+        ttl_secs: u64,
         headers: &[(&str, &str)],
     ) -> Result<String> {
+        let ttl = Duration::from_secs(ttl_secs);
         if let Some((at, body)) = self
             .cache
             .lock()
@@ -129,6 +147,45 @@ impl Client {
             .insert(key.to_string(), (Instant::now(), body.clone()));
         Ok(body)
     }
+}
+
+/// Restaurant API client backed by any [`HttpBackend`].
+pub struct ApiClient<H: HttpBackend> {
+    backend: H,
+}
+
+/// Native cached restaurant client.
+#[cfg(feature = "native")]
+pub type Client = ApiClient<ReqwestBackend>;
+
+#[cfg(feature = "native")]
+impl Client {
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_backend(ReqwestBackend::new()?))
+    }
+}
+
+impl<H: HttpBackend> ApiClient<H> {
+    pub fn with_backend(backend: H) -> Self {
+        Self { backend }
+    }
+
+    // Used by the compiled-in source modules.
+    #[allow(dead_code)]
+    pub(crate) async fn get_text(&self, key: &str, url: &str, ttl_secs: u64) -> Result<String> {
+        self.get_text_with(key, url, ttl_secs, &[]).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn get_text_with(
+        &self,
+        key: &str,
+        url: &str,
+        ttl_secs: u64,
+        headers: &[(&str, &str)],
+    ) -> Result<String> {
+        self.backend.get_text(key, url, ttl_secs, headers).await
+    }
 
     /// Fetch and parse the official FEHD restaurant-licence XML.
     pub async fn licences(&self) -> Result<LicenceReport> {
@@ -137,7 +194,7 @@ impl Client {
             return crate::sources::fehd::licences(self).await;
         }
         #[cfg(not(feature = "source-fehd"))]
-        bail!("FEHD source is not compiled into this binary")
+        anyhow::bail!("FEHD source is not compiled into this binary")
     }
 
     /// Search OpenRice's public restaurant JSON.
@@ -149,7 +206,7 @@ impl Client {
         #[cfg(not(feature = "source-openrice"))]
         {
             let _ = (query, limit);
-            bail!("OpenRice source is not compiled into this binary")
+            anyhow::bail!("OpenRice source is not compiled into this binary")
         }
     }
 
@@ -169,7 +226,7 @@ impl Client {
         #[cfg(not(feature = "source-foodpanda"))]
         {
             let _ = (latitude, longitude, query, limit);
-            bail!("Foodpanda source is not compiled into this binary")
+            anyhow::bail!("Foodpanda source is not compiled into this binary")
         }
     }
 }

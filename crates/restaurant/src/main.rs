@@ -1,15 +1,8 @@
 //! `hkrestaurant` — Hong Kong restaurant licences, OpenRice and Foodpanda.
 
-mod api;
-mod mcp;
-mod proxy;
-mod render;
-mod serve_http;
-mod sources;
-mod update;
-
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
+use hongkong_restaurant::{api, mcp, proxy, render, serve_http, update};
 use serde_json::json;
 
 use api::Client;

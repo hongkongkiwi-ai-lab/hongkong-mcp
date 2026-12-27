@@ -2,12 +2,12 @@
 
 use anyhow::{Context, Result};
 
-use crate::api::{Client, FoodpandaRestaurant};
+use crate::api::{ApiClient, FoodpandaRestaurant, HttpBackend};
 
 const URL: &str = "https://disco.deliveryhero.io/listing/api/v1/pandora/vendors";
 
-pub async fn nearby(
-    client: &Client,
+pub async fn nearby<H: HttpBackend>(
+    client: &ApiClient<H>,
     latitude: f64,
     longitude: f64,
     query: Option<&str>,
@@ -20,12 +20,7 @@ pub async fn nearby(
          &include=characteristics&limit={want}&offset=0"
     );
     let body = client
-        .get_text_with(
-            &url,
-            &url,
-            std::time::Duration::from_secs(120),
-            &[("x-disco-client-id", "web")],
-        )
+        .get_text_with(&url, &url, 120, &[("x-disco-client-id", "web")])
         .await?;
     let value: serde_json::Value =
         serde_json::from_str(&body).context("decoding Foodpanda listing")?;

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::api::{Client, Licence, LicenceReport};
+use crate::api::{ApiClient, HttpBackend, Licence, LicenceReport};
 
 const URL: &str = "https://www.fehd.gov.hk/english/licensing/license/text/LP_Restaurants_EN.XML";
 
@@ -59,10 +59,8 @@ struct Lp {
     expiry: String,
 }
 
-pub async fn licences(client: &Client) -> Result<LicenceReport> {
-    let body = client
-        .get_text("fehd", URL, std::time::Duration::from_secs(6 * 3600))
-        .await?;
+pub async fn licences<H: HttpBackend>(client: &ApiClient<H>) -> Result<LicenceReport> {
+    let body = client.get_text("fehd", URL, 6 * 3600).await?;
     let doc: FehdDoc =
         quick_xml::de::from_str(&body).context("parsing FEHD restaurant licences")?;
     let types: HashMap<String, String> = doc

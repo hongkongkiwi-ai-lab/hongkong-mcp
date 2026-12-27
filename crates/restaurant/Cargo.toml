@@ -10,25 +10,32 @@ readme = "README.md"
 keywords = ["hong-kong", "restaurants", "openrice", "foodpanda", "mcp"]
 categories = ["command-line-utilities"]
 
+[lib]
+name = "hongkong_restaurant"
+path = "src/lib.rs"
+
 [[bin]]
 name = "hkrestaurant"
 path = "src/main.rs"
+required-features = ["native"]
 
 [features]
-default = ["source-fehd", "source-openrice", "source-foodpanda"]
+default = ["native", "source-fehd", "source-openrice", "source-foodpanda"]
+native = ["dep:axum", "dep:clap", "dep:reqwest", "dep:tokio"]
 source-fehd = ["dep:quick-xml"]
 source-openrice = []
 source-foodpanda = []
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
-clap = { version = "4", features = ["derive", "env"] }
+async-trait = "0.1"
+axum = { version = "0.8", optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
 quick-xml = { version = "0.42", features = ["serialize"], optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"], optional = true }
 
 [profile.release]
 strip = "symbols"

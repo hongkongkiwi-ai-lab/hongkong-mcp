@@ -1,0 +1,25 @@
+[package]
+name = "hongkong-restaurant-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Cloudflare Workers MCP endpoint for Hong Kong restaurant licences, OpenRice, and Foodpanda"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+hongkong-restaurant-skill = { path = "..", default-features = false, features = ["source-fehd", "source-openrice", "source-foodpanda"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+worker = "0.9.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
