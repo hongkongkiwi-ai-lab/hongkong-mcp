@@ -120,17 +120,12 @@ rainfall forecast.
 | CLI | `hkweather <command>` | Interactive use and shell scripts |
 | JSON | `<command>` with `--json` | `jq`, automation, other programs |
 | MCP stdio | `hkweather mcp` | Desktop and CLI MCP clients |
-| Container | `docker run --rm -i hkweather mcp` | No local Rust toolchain |
+| MCP Streamable HTTP | `hkweather serve` | Networked MCP clients (`/mcp` + `/health`) |
+| Container | `docker run --rm -p 8921:8921 hkweather serve` | Docker or Apple Container |
 
-### MCP and authentication
+### MCP stdio
 
-This server is **stdio-only**: the client launches the process and speaks MCP
-over stdin/stdout. There is no listening port, so there is no network
-authentication layer and no API-key setting. Optional API keys in this project
-family apply only to servers that expose an HTTP transport. Keep the process
-local and let the MCP client manage it.
-
-Typical client entry:
+The client launches the process and speaks MCP over stdin/stdout:
 
 ```json
 {
@@ -145,13 +140,54 @@ Typical client entry:
 
 If the client does not inherit `PATH`, use the absolute installed path.
 
-### Docker and Apple container
+### MCP Streamable HTTP
+
+Expose JSON-RPC MCP over HTTP at `/mcp` plus a liveness check at `/health`:
+
+```bash
+hkweather serve --host 127.0.0.1 --port 8921
+```
+
+Options and environment variables:
+
+- `--host <HOST>` / `HKWEATHER_HOST` (default: `127.0.0.1`; use `0.0.0.0` in containers)
+- `--port <PORT>` / `HKWEATHER_PORT` (default: `8921`)
+- `--api-key <KEY>` / `HKWEATHER_API_KEY` / `MCP_API_KEY` — optional shared secret enforced on `/mcp` via `Authorization: Bearer <KEY>` or `X-API-Key: <KEY>` (`/health` stays unauthenticated)
+
+When bound to a loopback address (`127.0.0.1`, `localhost`, `::1`), requests with a non-loopback `Origin` header are rejected with `403 Forbidden` to prevent DNS-rebinding attacks.
+
+### Outbound proxy configuration
+
+CLI, MCP stdio, and MCP HTTP modes share unified outbound proxy support (`http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`):
+
+- `--proxy <URL>` — global flag overriding all proxy environment variables
+- `--no-proxy <LIST>` — global flag (comma-separated host/domain bypass list) overriding `NO_PROXY`/`no_proxy`
+
+Precedence (highest to lowest):
+
+1. `--proxy <URL>` / `--no-proxy <LIST>` CLI flags
+2. `MCP_PROXY` (routes all schemes)
+3. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, `NO_PROXY` (uppercase checked before lowercase)
+
+If both `--proxy` and any proxy environment variable are set (or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set), a warning is printed to `stderr` (never `stdout`, keeping stdio JSON-RPC framing intact) with any proxy credentials redacted as `***`.
+
+```bash
+hkweather --proxy socks5h://127.0.0.1:1080 current
+hkweather --proxy http://proxy.internal:8080 --no-proxy localhost,127.0.0.1 serve
+```
+
+### Docker and Apple Container
+
+The multi-arch OCI `Dockerfile` builds for both `linux/amd64` and `linux/arm64`:
 
 ```bash
 docker build -t hkweather .
 docker run --rm hkweather --help
-docker run --rm -i hkweather mcp          # stdio MCP
-docker compose run --rm stdio             # same, through Compose
+docker run --rm -i hkweather mcp                                  # stdio MCP
+docker run --rm -p 8921:8921 hkweather serve                      # Streamable HTTP MCP
+docker run --rm -p 8921:8921 -e MCP_API_KEY=secret hkweather serve
+docker compose up http                                            # HTTP via Compose
+docker compose --profile stdio run --rm stdio                     # stdio via Compose
 ```
 
 Apple's `container` runtime uses the same OCI image:
@@ -160,17 +196,19 @@ Apple's `container` runtime uses the same OCI image:
 container build -t hkweather .
 container run --rm hkweather --help
 container run --rm -i hkweather mcp
+container run --rm -p 8921:8921 hkweather serve
 ```
 
 The runtime image contains the release binary and CA certificates, runs as a
-non-root user, and defaults to `--help` so a bare `docker run` is harmless.
+non-root user (`uid 10001`), sets `HKWEATHER_HOST=0.0.0.0` and
+`HKWEATHER_PORT=8921`, exposes port `8921`, and defaults to `--help` so a bare
+`docker run` is harmless.
 
 ### Cloudflare and WASM
 
-There is no Worker or WASM deployment. The binary talks directly to upstream
-HTTP APIs over TLS and uses a Tokio runtime; packaging it as a stdio server is
-the supported integration. A Worker would need a separate HTTP/JavaScript
-adapter and is out of scope for this repo.
+There is no Cloudflare Containers, Worker, or WASM deployment. The binary talks
+directly to upstream HTTP APIs over TLS and uses a Tokio runtime; CLI, stdio,
+Streamable HTTP, Docker, and Apple Container are the supported run modes.
 
 ### Releases
 

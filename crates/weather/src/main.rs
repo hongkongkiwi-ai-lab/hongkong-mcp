@@ -2,6 +2,7 @@
 
 mod api;
 mod mcp;
+mod proxy;
 mod render;
 
 use std::time::Duration;
@@ -39,6 +40,14 @@ struct Cli {
     /// Cache HKO responses for N seconds (0 disables)
     #[arg(long, global = true, default_value_t = 60)]
     cache_ttl: u64,
+
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://). Overrides HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY/MCP_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated host/domain bypass list. Overrides NO_PROXY/no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -90,16 +99,41 @@ enum Command {
     },
     /// Run the MCP server over stdio
     Mcp,
+    /// Serve Streamable HTTP MCP on /mcp + /health
+    Serve {
+        /// Bind address (use 0.0.0.0 inside Docker / Apple Container)
+        #[arg(long, env = "HKWEATHER_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Bind port
+        #[arg(long, env = "HKWEATHER_PORT", default_value_t = 8921)]
+        port: u16,
+        /// Optional Bearer / X-API-Key required on /mcp (also reads MCP_API_KEY)
+        #[arg(long, env = "HKWEATHER_API_KEY")]
+        api_key: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    proxy::set_cli_overrides(cli.proxy.clone(), cli.no_proxy.clone());
     let lang = Lang::parse(&cli.lang)?;
     let client = Client::new(Duration::from_secs(cli.cache_ttl))?;
 
-    if let Command::Mcp = cli.command {
-        return mcp::serve(client).await;
+    match cli.command {
+        Command::Mcp => return mcp::serve(client).await,
+        Command::Serve {
+            host,
+            port,
+            api_key,
+        } => {
+            let api_key = api_key
+                .or_else(|| std::env::var("MCP_API_KEY").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return mcp::serve_http(client, &host, port, api_key).await;
+        }
+        _ => {}
     }
 
     match cli.command {
@@ -250,7 +284,7 @@ async fn main() -> Result<()> {
         Command::Update { check, force } => {
             update::run(&UPDATER, check, force)?;
         }
-        Command::Mcp => unreachable!(),
+        Command::Mcp | Command::Serve { .. } => unreachable!(),
     }
     Ok(())
 }

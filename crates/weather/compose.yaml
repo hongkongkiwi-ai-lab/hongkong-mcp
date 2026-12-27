@@ -1,5 +1,16 @@
 services:
+  http:
+    build: .
+    image: hkweather:local
+    ports:
+      - "8921:8921"
+    environment:
+      HKWEATHER_HOST: "0.0.0.0"
+      HKWEATHER_PORT: "8921"
+    command: ["serve"]
+
   stdio:
+    profiles: ["stdio"]
     build: .
     image: hkweather:local
     stdin_open: true

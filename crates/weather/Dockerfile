@@ -15,6 +15,10 @@ RUN apt-get update \
 
 COPY --from=build /src/target/release/hkweather /usr/local/bin/hkweather
 
+ENV HKWEATHER_HOST=0.0.0.0 \
+    HKWEATHER_PORT=8921
+EXPOSE 8921
+
 USER app
 ENTRYPOINT ["hkweather"]
 CMD ["--help"]
