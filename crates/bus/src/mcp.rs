@@ -1,8 +1,12 @@
 //! MCP server over stdio and Streamable HTTP (`/mcp` + `/health`).
 
+#[cfg(feature = "native")]
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+#[cfg(feature = "native")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(feature = "native")]
 use axum::{
     Router,
     body::Bytes,
@@ -12,13 +16,16 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
+#[cfg(feature = "native")]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::api::{Client, Operator, RED_MINIBUS};
 use crate::render;
 
+#[cfg(feature = "native")]
 const MAX_BODY: usize = 1024 * 1024;
 
+#[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
@@ -48,7 +55,7 @@ pub async fn serve(client: Client) -> Result<()> {
     Ok(())
 }
 
-fn parse_error(message: &str) -> Value {
+pub fn parse_error(message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": null,
@@ -92,6 +99,7 @@ pub async fn handle_request(client: &Client, request: Value) -> Option<Value> {
     Some(response)
 }
 
+#[cfg(feature = "native")]
 #[derive(Clone)]
 struct HttpState {
     client: Arc<Client>,
@@ -99,6 +107,7 @@ struct HttpState {
     allow_any_origin: bool,
 }
 
+#[cfg(feature = "native")]
 fn content_type_is_json(headers: &HeaderMap) -> bool {
     headers
         .get("content-type")
@@ -110,6 +119,7 @@ fn content_type_is_json(headers: &HeaderMap) -> bool {
 /// DNS-rebinding protection for loopback bindings: allow requests without an
 /// `Origin` header, or with an `Origin` pointing strictly to `localhost`,
 /// `127.0.0.1`, or `[::1]` over `http://` or `https://`.
+#[cfg(feature = "native")]
 pub fn valid_origin(headers: &HeaderMap) -> bool {
     let Some(raw) = headers.get("origin") else {
         return true;
@@ -157,6 +167,7 @@ pub fn valid_origin(headers: &HeaderMap) -> bool {
     host_ok && port_ok
 }
 
+#[cfg(feature = "native")]
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -168,6 +179,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(feature = "native")]
 fn authorized(headers: &HeaderMap, expected_key: &str) -> bool {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some(token) = auth
@@ -185,6 +197,7 @@ fn authorized(headers: &HeaderMap, expected_key: &str) -> bool {
     false
 }
 
+#[cfg(feature = "native")]
 async fn health() -> Response {
     axum::Json(json!({
         "status": "ok",
@@ -193,6 +206,7 @@ async fn health() -> Response {
     .into_response()
 }
 
+#[cfg(feature = "native")]
 async fn method_not_allowed_mcp() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
@@ -201,6 +215,7 @@ async fn method_not_allowed_mcp() -> Response {
         .into_response()
 }
 
+#[cfg(feature = "native")]
 async fn handle_mcp_http(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -219,6 +234,7 @@ async fn handle_mcp_http(
     }
 }
 
+#[cfg(feature = "native")]
 pub fn http_router(client: Arc<Client>, api_key: Option<String>, allow_any_origin: bool) -> Router {
     let state = HttpState {
         client,
@@ -262,6 +278,7 @@ pub fn http_router(client: Arc<Client>, api_key: Option<String>, allow_any_origi
     Router::new().route("/health", get(health)).merge(protected)
 }
 
+#[cfg(feature = "native")]
 pub async fn serve_http(
     client: Client,
     host: &str,
@@ -535,7 +552,7 @@ async fn call(client: &Client, request: &Value) -> Result<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
 

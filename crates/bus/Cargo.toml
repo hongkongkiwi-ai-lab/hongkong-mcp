@@ -10,19 +10,29 @@ readme = "README.md"
 keywords = ["hong-kong", "bus", "minibus", "eta", "mcp"]
 categories = ["command-line-utilities"]
 
+[lib]
+name = "hongkong_bus_skill"
+path = "src/lib.rs"
+
 [[bin]]
 name = "hkbus"
 path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = ["dep:axum", "dep:clap", "dep:reqwest", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive", "env"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+async-trait = "0.1"
+axum = { version = "0.8", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "wasmbind"] }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread"], optional = true }
 
 [profile.release]
 strip = "symbols"

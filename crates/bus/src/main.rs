@@ -1,14 +1,12 @@
 //! `hkbus` — Hong Kong bus routes and live ETAs.
 
-mod api;
-mod mcp;
-mod proxy;
-mod render;
-
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use api::{Client, Operator};
+use hongkong_bus_skill::{
+    api::{self, Client, Operator},
+    mcp, proxy, render,
+};
 
 mod update;
 

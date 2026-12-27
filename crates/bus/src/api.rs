@@ -5,10 +5,12 @@
 //! or ETA feed; they are represented by reference data in [`private`].
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -169,14 +171,22 @@ pub struct Eta {
     pub data_time: String,
 }
 
-pub struct Client {
-    http: reqwest::Client,
-    cache: Mutex<HashMap<String, (Instant, Value)>>,
-    html_cache: Mutex<HashMap<String, (Instant, String)>>,
+/// Transport abstraction so the same bus API client runs on native (`reqwest`)
+/// and `wasm32-unknown-unknown` (Cloudflare Workers `Fetch`).
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(&self, url: &str) -> Result<String>;
+    async fn post_json(&self, url: &str, body: &Value) -> Result<String>;
 }
 
-impl Client {
-    pub fn new() -> Result<Self> {
+#[cfg(feature = "native")]
+struct ReqwestBackend {
+    http: reqwest::Client,
+}
+
+#[cfg(feature = "native")]
+impl ReqwestBackend {
+    fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(concat!(
                 "hongkong-bus-skill/",
@@ -187,68 +197,106 @@ impl Client {
         let builder = crate::proxy::apply_proxy(builder).map_err(|e| anyhow::anyhow!(e))?;
         Ok(Self {
             http: builder.build()?,
+        })
+    }
+}
+
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(&self, url: &str) -> Result<String> {
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            bail!("{url} returned HTTP {status}");
+        }
+        Ok(body)
+    }
+
+    async fn post_json(&self, url: &str, body: &Value) -> Result<String> {
+        let response = self
+            .http
+            .post(url)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("{url} returned HTTP {status}");
+        }
+        Ok(text)
+    }
+}
+
+pub struct Client {
+    http: Arc<dyn HttpBackend>,
+    cache: Mutex<HashMap<String, (DateTime<Utc>, Value)>>,
+    html_cache: Mutex<HashMap<String, (DateTime<Utc>, String)>>,
+}
+
+impl Client {
+    pub fn with_backend(http: Arc<dyn HttpBackend>) -> Self {
+        Self {
+            http,
             cache: Mutex::new(HashMap::new()),
             html_cache: Mutex::new(HashMap::new()),
-        })
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_backend(Arc::new(ReqwestBackend::new()?)))
     }
 
     async fn get(&self, url: &str, ttl: Duration) -> Result<Value> {
+        let now = Utc::now();
         if let Some((at, value)) = self
             .cache
             .lock()
             .expect("bus cache poisoned")
             .get(url)
             .cloned()
-            && at.elapsed() < ttl
+            && (now - at).to_std().is_ok_and(|elapsed| elapsed < ttl)
         {
             return Ok(value);
         }
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            bail!("{url} returned HTTP {status}");
-        }
+        let body = self.http.get_text(url).await?;
         let value: Value =
             serde_json::from_str(&body).with_context(|| format!("decoding {url}"))?;
         self.cache
             .lock()
             .expect("bus cache poisoned")
-            .insert(url.to_string(), (Instant::now(), value.clone()));
+            .insert(url.to_string(), (Utc::now(), value.clone()));
         Ok(value)
     }
 
     async fn get_html(&self, url: &str) -> Result<String> {
+        let now = Utc::now();
         if let Some((at, body)) = self
             .html_cache
             .lock()
             .expect("bus cache poisoned")
             .get(url)
             .cloned()
-            && at.elapsed() < Duration::from_secs(21_600)
+            && (now - at)
+                .to_std()
+                .is_ok_and(|elapsed| elapsed < Duration::from_secs(21_600))
         {
             return Ok(body);
         }
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            bail!("{url} returned HTTP {status}");
-        }
+        let body = self.http.get_text(url).await?;
         self.html_cache
             .lock()
             .expect("bus cache poisoned")
-            .insert(url.to_string(), (Instant::now(), body.clone()));
+            .insert(url.to_string(), (Utc::now(), body.clone()));
         Ok(body)
     }
 
@@ -400,18 +448,7 @@ impl Client {
     }
 
     async fn post(&self, url: &str, body: Value) -> Result<Value> {
-        let response = self
-            .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            bail!("{url} returned HTTP {status}");
-        }
+        let text = self.http.post_json(url, &body).await?;
         serde_json::from_str(&text).with_context(|| format!("decoding {url}"))
     }
 
