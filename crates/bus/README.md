@@ -1,7 +1,19 @@
-# hongkong-bus-skill
+![Hong Kong  /  Transport · Bus arrivals](.github/readme.svg)
 
-Hong Kong bus routes, stops and live next-arrival times in one Rust CLI and
-MCP server.
+# Hong Kong Buses
+
+**Find the right stop for KMB route 1 and check when the next bus reaches Chuk Yuen.**
+
+`hkbus` · Rust CLI and MCP server · [Install](#install) · [Usage](#usage) · [MCP](#mcp) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkbus stops kmb 1 --direction outbound
+hkbus eta kmb 1 "Chuk Yuen"
+```
+
+For stops with similar names, check the direction on the route list first.
+
+## Operator coverage
 
 | Operator | Routes | Stops | Live ETA |
 | --- | --- | --- | --- |
@@ -19,7 +31,7 @@ MCP server.
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-bus-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-bus-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -27,17 +39,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-bus-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-bus-skill/main/scripts/install.sh | HKBUS_REPO=hongkongkiwi-ai-lab/hongkong-bus-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-bus-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-bus-skill
 cd hongkong-bus-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-bus-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-bus-skill --locked
 # or: cargo build --release --locked   # target/release/hkbus
 ```
 
