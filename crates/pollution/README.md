@@ -1,22 +1,16 @@
-<div align="center">
+![Hong Kong  /  Environment · Air quality](.github/readme.svg)
 
-<img src="assets/logo.svg" width="84" height="84" alt="hkpollution">
+# Hong Kong Air Quality
 
-# hkpollution
-
-**Hong Kong air quality in one binary.**
-
-Current AQHI, pollutant concentrations, forecasts, street-level model data and
-the official health advice — from official open data, as a CLI for humans and an
-MCP server for agents.
-
-[![CI](https://github.com/hongkong-ai-labs/hongkong-pollution-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/hongkong-ai-labs/hongkong-pollution-skill/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/hongkong-ai-labs/hongkong-pollution-skill?style=flat-square&color=0e9488)](https://github.com/hongkong-ai-labs/hongkong-pollution-skill/releases/latest)
+[![CI](https://github.com/hongkongkiwi-ai-lab/hongkong-pollution-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/hongkongkiwi-ai-lab/hongkong-pollution-skill/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hongkongkiwi-ai-lab/hongkong-pollution-skill?style=flat-square&color=0e9488)](https://github.com/hongkongkiwi-ai-lab/hongkong-pollution-skill/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-0e9488?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-0e9488?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
-[![MCP](https://img.shields.io/badge/MCP-stdio-0e9488?style=flat-square)](https://modelcontextprotocol.io)
 
-</div>
+**See which Hong Kong stations report the highest AQHI, PM2.5 and nitrogen dioxide readings alongside the weather.**
+
+`hkpollution` · Rust CLI and MCP server · [Install](#install) · [Data sources](#data-sources) · [MCP](#mcp-server) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+Sample output
 
 ```console
 $ hkpollution summary --with-weather | tail -6
@@ -36,34 +30,25 @@ matching binary, so an agent can answer Hong Kong air-quality questions with
 nothing else wired up:
 
 ```sh
-npx skills add hongkong-ai-labs/hongkong-pollution-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-pollution-skill
 ```
 
 **Prebuilt binary** — macOS (Intel or Apple silicon) and Linux (x86_64 or
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-pollution-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-pollution-skill/main/scripts/install.sh | HKPOLLUTION_REPO=hongkongkiwi-ai-lab/hongkong-pollution-skill sh
 ```
 
-**From source or crates.io** — Rust 1.85 or newer, no C toolchain needed:
+**From source** — Rust 1.85 or newer, no C toolchain needed:
 
 ```sh
-cargo install hkpollution --locked
-# or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-pollution-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-pollution-skill --locked
 ```
 
-**Homebrew** (once the tap is published):
+**Local container build**
 
 ```sh
-brew tap hongkong-ai-labs/tap && brew install hkpollution
-```
-
-**Container** — a small multi-arch OCI image, or build it locally:
-
-```sh
-docker run --rm ghcr.io/hongkong-ai-labs/hkpollution aqhi --json
 docker build -t hkpollution .
 docker run --rm hkpollution aqhi --json
 docker run --rm -p 8080:8080 -e MCP_API_KEY=change-me hkpollution serve
@@ -742,10 +727,8 @@ recorded in [`NOTES.md`](NOTES.md).
 just release 0.4.0
 ```
 
-That creates and pushes the annotated tag `v0.4.0`;
-[`.github/workflows/release.yml`](.github/workflows/release.yml) then checks the
-tag against `Cargo.toml` and `CHANGELOG.md`, builds four targets, smoke-tests
-the native ones, and publishes a GitHub release:
+This creates and pushes the annotated tag `v0.4.0`.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) uses the [shared Rust workflow](https://github.com/hongkongkiwi-ai-lab/.github/blob/main/RELEASING.md) to publish release archives. Example filenames for Unix platforms follow.
 
 | Asset | Target |
 | --- | --- |
@@ -754,11 +737,6 @@ the native ones, and publishes a GitHub release:
 | `hkpollution-v0.4.0-x86_64-unknown-linux-musl.tar.gz` | Linux, x86_64 (static) |
 | `hkpollution-v0.4.0-aarch64-unknown-linux-musl.tar.gz` | Linux, aarch64 (static) |
 | `SHA256SUMS` | Checksums for every tarball |
-
-The same run also publishes `ghcr.io/hongkong-ai-labs/hkpollution:<tag>` and
-`:latest` (multi-arch, from the static musl builds) and, when a `BREW_TOKEN`
-secret with repo scope exists, regenerates `Formula/hkpollution.rb` in
-`hongkong-ai-labs/homebrew-tap` from the two macOS sha256s.
 
 `scripts/install.sh` reads the latest release, so re-running the one-liner
 upgrades an installed binary and leaves an up-to-date one alone. Installed
@@ -774,4 +752,4 @@ the snapshots after an intentional change.
 
 ## License
 
-MIT © [hongkong-ai-labs](https://github.com/hongkong-ai-labs). See [LICENSE](LICENSE).
+MIT © hongkong-ai-labs. See [LICENSE](LICENSE).
