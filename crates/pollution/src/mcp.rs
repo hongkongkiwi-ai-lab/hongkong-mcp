@@ -23,10 +23,70 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Revisions this server still answers for older clients.
 pub const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 
+/// Maximum allowed size of a single JSON-RPC stdio line (2 MiB).
+#[cfg(feature = "native")]
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+
+#[cfg(feature = "native")]
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    Line(String),
+    TooLarge,
+    Eof,
+}
+
+#[cfg(feature = "native")]
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(LineRead::Eof);
+            }
+            if oversized {
+                return Ok(LineRead::TooLarge);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len().saturating_add(pos) > max_bytes {
+                    oversized = true;
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            if oversized {
+                return Ok(LineRead::TooLarge);
+            }
+            break;
+        }
+        let len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(LineRead::Line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 /// Serve JSON-RPC on stdin/stdout until stdin reaches EOF.
 ///
@@ -36,13 +96,24 @@ const INVALID_PARAMS: i64 = -32602;
 #[cfg(feature = "native")]
 pub fn serve() -> Result<()> {
     let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = handle_line(&line) {
+    loop {
+        let response = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLarge => Some(error_response(
+                None,
+                INVALID_REQUEST,
+                &format!("request line exceeds maximum size of {MAX_STDIO_LINE_BYTES} bytes"),
+            )),
+            LineRead::Line(line) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                handle_line(&line)
+            }
+        };
+        if let Some(response) = response {
             let encoded = serde_json::to_string(&response)?;
             writeln!(stdout, "{encoded}")?;
             stdout.flush()?;
@@ -65,29 +136,18 @@ pub async fn handle_line(line: &str) -> Option<Value> {
     }
 }
 
-/// Dispatch a parsed JSON-RPC 2.0 request (or batch of requests).
+/// Dispatch a parsed JSON-RPC 2.0 request.
+///
+/// JSON-RPC batch arrays are rejected with `-32600` per MCP 2025-06-18.
 #[must_use]
 #[maybe_async::maybe_async]
 pub async fn handle_value(request: &Value) -> Option<Value> {
-    if let Some(items) = request.as_array() {
-        if items.is_empty() {
-            return Some(error_response(
-                None,
-                INVALID_REQUEST,
-                "invalid request: empty batch",
-            ));
-        }
-        let mut responses = Vec::with_capacity(items.len());
-        for item in items {
-            if let Some(response) = dispatch(item).await {
-                responses.push(response);
-            }
-        }
-        return if responses.is_empty() {
-            None
-        } else {
-            Some(Value::Array(responses))
-        };
+    if request.is_array() {
+        return Some(error_response(
+            None,
+            INVALID_REQUEST,
+            "JSON-RPC batch requests are not supported",
+        ));
     }
     dispatch(request).await
 }
@@ -559,6 +619,7 @@ fn tools_list() -> Value {
                     "annotations".to_string(),
                     json!({
                         "readOnlyHint": true,
+                        "destructiveHint": false,
                         "idempotentHint": true,
                         "openWorldHint": true
                     }),
@@ -585,7 +646,7 @@ async fn call_tool(id: Option<Value>, params: Option<&Value>) -> Value {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    apply_call_cache(&arguments);
+    let _cache_guard = apply_call_cache(&arguments);
     let outcome = match name {
         "air_quality_aqhi" => tool_aqhi(&arguments).await,
         "pollutant_concentrations" => tool_pollutants(&arguments).await,
@@ -611,19 +672,18 @@ async fn call_tool(id: Option<Value>, params: Option<&Value>) -> Value {
             return error_response(id, INVALID_PARAMS, &format!("unknown tool: {other}"));
         }
     };
-    // A per-call cache override must not leak into the next call.
-    http::configure_cache(false, None);
     success(id, tool_payload(outcome))
 }
 
-/// Honour the optional `no_cache` and `max_age` arguments of a single call.
-fn apply_call_cache(arguments: &Value) {
+/// Honour the optional `no_cache` and `max_age` arguments of a single call
+/// using a thread-local RAII guard so concurrent calls never race.
+fn apply_call_cache(arguments: &Value) -> http::CacheOverrideGuard {
     let no_cache = arguments
         .get("no_cache")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let max_age = arguments.get("max_age").and_then(Value::as_u64);
-    http::configure_cache(no_cache, max_age);
+    http::scoped_cache_override(no_cache, max_age)
 }
 
 fn tool_payload(outcome: Result<Value>) -> Value {
@@ -952,4 +1012,50 @@ fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
         "id": id.unwrap_or(Value::Null),
         "error": { "code": code, "message": message }
     })
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn batch_arrays_are_rejected_with_invalid_request() {
+        let batch = json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]);
+        let resp = handle_value(&batch).expect("error response");
+        assert_eq!(resp["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn all_tools_have_complete_annotations() {
+        let list = tools_list();
+        let tools = list["tools"].as_array().expect("tools array");
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let ann = &tool["annotations"];
+            assert_eq!(ann["readOnlyHint"], true, "tool {}", tool["name"]);
+            assert_eq!(ann["destructiveHint"], false, "tool {}", tool["name"]);
+            assert_eq!(ann["idempotentHint"], true, "tool {}", tool["name"]);
+            assert_eq!(ann["openWorldHint"], true, "tool {}", tool["name"]);
+        }
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_and_recovers() {
+        let input = b"{\"ok\":1}\n0123456789abcdef\n{\"ok\":2}\n";
+        let mut cursor = Cursor::new(&input[..]);
+        assert_eq!(
+            read_bounded_line(&mut cursor, 10).unwrap(),
+            LineRead::Line("{\"ok\":1}".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 10).unwrap(),
+            LineRead::TooLarge
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 10).unwrap(),
+            LineRead::Line("{\"ok\":2}".to_string())
+        );
+        assert_eq!(read_bounded_line(&mut cursor, 10).unwrap(), LineRead::Eof);
+    }
 }

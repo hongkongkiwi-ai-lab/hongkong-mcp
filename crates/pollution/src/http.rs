@@ -5,6 +5,7 @@
 //! the first attempt. All callers go through [`get_text`] or [`get_cached`], so
 //! they share the same timeouts and retry policy.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "native")]
 use std::thread::sleep;
@@ -46,6 +47,48 @@ const NO_OVERRIDE: u64 = u64::MAX;
 
 static CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 static MAX_AGE: AtomicU64 = AtomicU64::new(NO_OVERRIDE);
+
+thread_local! {
+    static THREAD_CACHE_OVERRIDE: Cell<Option<(bool, Option<u64>)>> = const { Cell::new(None) };
+}
+
+/// RAII guard that scopes a per-call cache override to the current thread.
+///
+/// Restores the previous thread-local override on drop so concurrent HTTP MCP
+/// requests never mutate or race on process-wide cache settings.
+pub struct CacheOverrideGuard {
+    prev: Option<(bool, Option<u64>)>,
+}
+
+impl Drop for CacheOverrideGuard {
+    fn drop(&mut self) {
+        THREAD_CACHE_OVERRIDE.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Scope a per-call `no_cache` / `max_age` override to the current thread.
+#[must_use]
+pub fn scoped_cache_override(no_cache: bool, max_age: Option<u64>) -> CacheOverrideGuard {
+    let prev = THREAD_CACHE_OVERRIDE.with(|cell| cell.replace(Some((!no_cache, max_age))));
+    CacheOverrideGuard { prev }
+}
+
+#[cfg(feature = "native")]
+fn effective_cache_policy(default_ttl: u64) -> Option<u64> {
+    if let Some((enabled, max_age)) = THREAD_CACHE_OVERRIDE.with(Cell::get) {
+        if !enabled {
+            return None;
+        }
+        return Some(max_age.unwrap_or(default_ttl));
+    }
+    if !CACHE_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(match MAX_AGE.load(Ordering::Relaxed) {
+        NO_OVERRIDE => default_ttl,
+        override_ttl => override_ttl,
+    })
+}
 
 /// Apply `--no-cache`, `--max-age` and `--refresh` to every later request in
 /// this process. `max_age` replaces the per-source TTL; `Some(0)` refetches and
@@ -158,12 +201,8 @@ mod native_impl {
     /// its window without a rewrite, and a network failure serves the stale body
     /// rather than failing. A cold miss still returns the error.
     pub fn get_cached(url: &str, ttl_secs: u64) -> Result<String> {
-        if !CACHE_ENABLED.load(Ordering::Relaxed) {
+        let Some(ttl) = effective_cache_policy(ttl_secs) else {
             return get_text(url);
-        }
-        let ttl = match MAX_AGE.load(Ordering::Relaxed) {
-            NO_OVERRIDE => ttl_secs,
-            override_ttl => override_ttl,
         };
         if let Some(body) = cache::read(url, ttl) {
             return Ok(body);
@@ -318,5 +357,24 @@ mod tests {
             None,
             "HTTP-date values fall back to the fixed backoff"
         );
+    }
+
+    #[test]
+    fn scoped_cache_override_is_isolated_per_thread_and_restores_on_drop() {
+        assert_eq!(super::effective_cache_policy(300), Some(300));
+        {
+            let _guard = super::scoped_cache_override(true, Some(10));
+            assert_eq!(super::effective_cache_policy(300), None);
+            let other = std::thread::spawn(|| super::effective_cache_policy(300))
+                .join()
+                .expect("join thread");
+            assert_eq!(other, Some(300));
+        }
+        assert_eq!(super::effective_cache_policy(300), Some(300));
+        {
+            let _guard = super::scoped_cache_override(false, Some(42));
+            assert_eq!(super::effective_cache_policy(300), Some(42));
+        }
+        assert_eq!(super::effective_cache_policy(300), Some(300));
     }
 }

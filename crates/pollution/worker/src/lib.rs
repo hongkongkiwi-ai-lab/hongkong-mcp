@@ -56,9 +56,66 @@ async fn fetch_text_inner(url: &str) -> SkillResult<String> {
     Ok(body)
 }
 
-fn cors(mut response: Response) -> worker::Result<Response> {
+fn extract_bearer_token(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    let scheme = trimmed.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = trimmed.get(6..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+fn is_origin_allowed(origin: &str, env: &Env) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if let Ok(parsed) = worker::Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && (parsed.path() == "/" || parsed.path().is_empty())
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed
+            .host_str()
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]"))
+    {
+        return true;
+    }
+    if let Ok(allowed) = env.var("MCP_ALLOWED_ORIGINS") {
+        let allowed = allowed.to_string();
+        for entry in allowed.split(',') {
+            let entry = entry.trim().trim_end_matches('/');
+            if !entry.is_empty() && entry.eq_ignore_ascii_case(trimmed.trim_end_matches('/')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn content_type_is_json(req: &Request) -> bool {
+    req.headers()
+        .get("Content-Type")
+        .ok()
+        .flatten()
+        .and_then(|v| v.split(';').next().map(|s| s.trim().to_string()))
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+}
+
+fn cors(mut response: Response, origin: Option<&str>) -> worker::Result<Response> {
     let headers = response.headers_mut();
-    headers.set("Access-Control-Allow-Origin", "*")?;
+    if let Some(origin) = origin {
+        headers.set("Access-Control-Allow-Origin", origin)?;
+        headers.set("Vary", "Origin")?;
+    }
     headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
     headers.set("Access-Control-Expose-Headers", "mcp-session-id")?;
     headers.set("Cache-Control", "no-store")?;
@@ -69,9 +126,9 @@ fn cors(mut response: Response) -> worker::Result<Response> {
     Ok(response)
 }
 
-fn json_response(value: &Value, status: u16) -> worker::Result<Response> {
+fn json_response(value: &Value, status: u16, origin: Option<&str>) -> worker::Result<Response> {
     let response = Response::from_json(value)?.with_status(status);
-    cors(response)
+    cors(response, origin)
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -101,31 +158,36 @@ fn authorized(req: &Request, env: &Env) -> bool {
     let Some(expected) = expected else {
         return true;
     };
-    let bearer = req
-        .headers()
-        .get("Authorization")
-        .ok()
-        .flatten()
-        .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string));
-    let api_key = req.headers().get("X-API-Key").ok().flatten();
-    bearer.is_some_and(|v| constant_time_eq(v.as_bytes(), expected.as_bytes()))
-        || api_key.is_some_and(|v| constant_time_eq(v.as_bytes(), expected.as_bytes()))
+    if let Some(auth) = req.headers().get("Authorization").ok().flatten()
+        && let Some(token) = extract_bearer_token(&auth)
+        && constant_time_eq(token.as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+    if let Some(api_key) = req.headers().get("X-API-Key").ok().flatten()
+        && !api_key.trim().is_empty()
+        && constant_time_eq(api_key.trim().as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+    false
 }
 
-async fn handle_mcp(mut req: Request) -> worker::Result<Response> {
+async fn handle_mcp(mut req: Request, origin: Option<&str>) -> worker::Result<Response> {
     let payload: Value = match req.json().await {
         Ok(payload) => payload,
         Err(error) => {
             return json_response(
                 &rpc_error(Value::Null, -32700, &format!("Parse error: {error}")),
                 400,
+                origin,
             );
         }
     };
 
     match mcp::handle_value(&payload).await {
-        Some(response) => json_response(&response, 200),
-        None => cors(Response::empty()?.with_status(202)),
+        Some(response) => json_response(&response, 200, origin),
+        None => cors(Response::empty()?.with_status(202), origin),
     }
 }
 
@@ -134,10 +196,22 @@ async fn main(req: Request, env: Env, _ctx: Context) -> worker::Result<Response>
     http::set_backend(WorkerHttpClient);
 
     let path = req.path();
+    let req_origin = req.headers().get("Origin").ok().flatten();
+
     if req.method() == Method::Options {
-        return cors(Response::empty()?.with_status(204));
+        if let Some(ref origin) = req_origin
+            && !is_origin_allowed(origin, &env)
+        {
+            return Response::error("Forbidden origin", 403);
+        }
+        return cors(Response::empty()?.with_status(204), req_origin.as_deref());
     }
     if path == "/health" {
+        if let Some(ref origin) = req_origin
+            && !is_origin_allowed(origin, &env)
+        {
+            return Response::error("Forbidden origin", 403);
+        }
         return json_response(
             &json!({
                 "status": "ok",
@@ -147,16 +221,41 @@ async fn main(req: Request, env: Env, _ctx: Context) -> worker::Result<Response>
                 "runtime": "cloudflare-workers"
             }),
             200,
+            req_origin.as_deref(),
         );
     }
     if path != "/mcp" && !path.starts_with("/mcp/") && path != "/" {
-        return cors(Response::error("Not found", 404)?);
+        return cors(Response::error("Not found", 404)?, req_origin.as_deref());
+    }
+    if let Some(ref origin) = req_origin
+        && !is_origin_allowed(origin, &env)
+    {
+        return Response::error("Forbidden origin", 403);
     }
     if req.method() != Method::Post {
-        return cors(Response::error("Use POST for Streamable HTTP MCP", 405)?);
+        return cors(
+            Response::error("Use POST for Streamable HTTP MCP", 405)?,
+            req_origin.as_deref(),
+        );
     }
     if !authorized(&req, &env) {
-        return cors(Response::error("Unauthorized", 401)?);
+        let mut resp = Response::error("Unauthorized", 401)?;
+        resp.headers_mut().set("WWW-Authenticate", "Bearer")?;
+        return cors(resp, req_origin.as_deref());
     }
-    handle_mcp(req).await
+    if !content_type_is_json(&req) {
+        return cors(
+            Response::error("Content-Type must be application/json", 415)?,
+            req_origin.as_deref(),
+        );
+    }
+    if let Some(version) = req.headers().get("MCP-Protocol-Version").ok().flatten()
+        && !mcp::SUPPORTED_VERSIONS.contains(&version.trim())
+    {
+        return cors(
+            Response::error("Unsupported MCP-Protocol-Version", 400)?,
+            req_origin.as_deref(),
+        );
+    }
+    handle_mcp(req, req_origin.as_deref()).await
 }

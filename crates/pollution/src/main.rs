@@ -188,6 +188,12 @@ fn extract_global_proxy_args(
     Ok((cli_proxy, cli_no_proxy, remaining))
 }
 
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 fn command_mcp(args: &[String], force_http: bool) -> Result<()> {
     if !force_http && args.is_empty() {
         return mcp::serve();
@@ -197,6 +203,8 @@ fn command_mcp(args: &[String], force_http: bool) -> Result<()> {
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
     let mut api_key: Option<String> = None;
+    let mut allow_unauthenticated = false;
+    let mut allowed_origins: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -231,6 +239,24 @@ fn command_mcp(args: &[String], force_http: bool) -> Result<()> {
                 http_mode = true;
                 i += 2;
             }
+            "--allow-unauthenticated" => {
+                allow_unauthenticated = true;
+                http_mode = true;
+                i += 1;
+            }
+            "--allowed-origins" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(Error::usage("--allowed-origins requires a value"));
+                };
+                allowed_origins.extend(
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                );
+                http_mode = true;
+                i += 2;
+            }
             arg if arg.starts_with("--host=") => {
                 host = Some(arg["--host=".len()..].to_string());
                 http_mode = true;
@@ -247,6 +273,17 @@ fn command_mcp(args: &[String], force_http: bool) -> Result<()> {
             }
             arg if arg.starts_with("--api-key=") => {
                 api_key = Some(arg["--api-key=".len()..].to_string());
+                http_mode = true;
+                i += 1;
+            }
+            arg if arg.starts_with("--allowed-origins=") => {
+                let val = &arg["--allowed-origins=".len()..];
+                allowed_origins.extend(
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                );
                 http_mode = true;
                 i += 1;
             }
@@ -289,13 +326,19 @@ fn command_mcp(args: &[String], force_http: bool) -> Result<()> {
 
     let resolved_api_key = api_key
         .or_else(|| std::env::var("MCP_API_KEY").ok())
+        .or_else(|| std::env::var("POLLUTION_MCP_API_KEY").ok())
+        .or_else(|| std::env::var("MCP_AUTH_TOKEN").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let resolved_allow_unauth = allow_unauthenticated || env_truthy("MCP_ALLOW_UNAUTHENTICATED");
 
     mcp_http::serve(&mcp_http::HttpConfig {
         host: resolved_host,
         port: resolved_port,
         api_key: resolved_api_key,
+        allow_unauthenticated: resolved_allow_unauth,
+        allowed_origins,
     })
 }
 
