@@ -1,6 +1,19 @@
-# Hong Kong MTR + ferry — MCP server + agent skill
+![Hong Kong  /  Transport · Trains and ferries](.github/readme.svg)
 
-A comprehensive Hong Kong transport integration for AI agents, written in Rust:
+# Hong Kong MTR
+
+**Check the MTR network for delays before looking up the next train from Tsim Sha Tsui.**
+
+`mtr-hk` · Rust CLI and MCP server · [Quick start](#quick-start) · [CLI](#cli) · [Tools](#tools) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+mtr-hk status
+mtr-hk next "Tsim Sha Tsui" --line=TWL
+```
+
+`TWL` narrows the station board to the Tsuen Wan line.
+
+## Ways to connect
 
 - **MCP server** (stdio and Streamable HTTP/SSE) with **15 tools** for live MTR status, delays, notices, next trains, journey planning, fares, Light Rail, MTR Bus, station accessibility, ferry operators/routes and live ferry ETAs.
 - **Agent skill** (`skills/mtr/SKILL.md`) that teaches an agent when and how to use each tool, with a CLI fallback.
@@ -15,7 +28,7 @@ Requires **Rust 1.89+** (`rustup` recommended).
 ```bash
 cargo install --path .
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-mtr-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-mtr-skill --locked
 mtr-hk status
 mtr-hk ferries
 ```
@@ -46,13 +59,13 @@ Prebuilt binaries for macOS (Intel or Apple silicon) and Linux (x86_64 or
 aarch64, static musl) are checksum-verified by the installer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-mtr-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-mtr-skill/main/scripts/install.sh | MTR_REPO=hongkongkiwi-ai-lab/hongkong-mtr-skill sh
 ```
 
 As an agent skill:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-mtr-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-mtr-skill
 npx skills update        # refresh the installed skill later
 ```
 
