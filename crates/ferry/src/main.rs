@@ -5,6 +5,7 @@ mod mcp;
 mod mcp_http;
 mod proxy;
 mod render;
+mod sources;
 mod update;
 
 use anyhow::{Result, bail};
@@ -117,9 +118,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Routes { operator } => {
             let routes = if operator.eq_ignore_ascii_case("all") {
-                let mut routes = client.routes(Operator::Hkkf).await?;
-                routes.extend(client.routes(Operator::SunFerry).await?);
-                routes
+                client.all_routes().await?
             } else {
                 client.routes(Operator::parse(&operator)?).await?
             };
