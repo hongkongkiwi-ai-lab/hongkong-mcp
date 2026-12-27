@@ -1,10 +1,46 @@
 //! Shared event model and compile-time source orchestration.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::{NaiveDate, Utc};
+#[cfg(feature = "native")]
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+
+/// Transport abstraction so the same LCSD client runs on native (`reqwest`)
+/// and `wasm32-unknown-unknown` (Cloudflare Workers `Fetch`).
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(&self, url: &str) -> Result<String>;
+}
+
+#[cfg(feature = "native")]
+struct ReqwestBackend {
+    http: reqwest::Client,
+}
+
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(&self, url: &str) -> Result<String> {
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("requesting {url}"))?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            bail!("{url} returned HTTP {status}");
+        }
+        Ok(body)
+    }
+}
 
 /// One event from any source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,10 +127,25 @@ pub struct Index {
 pub struct Client {
     // Read by sources that are compiled in; an empty source set does not use it.
     #[allow(dead_code)]
-    http: reqwest::Client,
+    http: Arc<dyn HttpBackend>,
+    #[cfg(feature = "native")]
+    #[allow(dead_code)]
+    reqwest: Option<reqwest::Client>,
+    #[allow(dead_code)]
+    cache: Mutex<HashMap<String, (DateTime<Utc>, String)>>,
 }
 
 impl Client {
+    pub fn with_backend(http: Arc<dyn HttpBackend>) -> Self {
+        Self {
+            http,
+            #[cfg(feature = "native")]
+            reqwest: None,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(feature = "native")]
     pub fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(concat!(
@@ -105,8 +156,38 @@ impl Client {
             .cookie_store(true)
             .timeout(Duration::from_secs(40));
         let builder = crate::proxy::apply_proxy(builder).map_err(anyhow::Error::msg)?;
-        let http = builder.build()?;
-        Ok(Self { http })
+        let reqwest = builder.build()?;
+        let backend = Arc::new(ReqwestBackend {
+            http: reqwest.clone(),
+        });
+        Ok(Self {
+            http: backend,
+            reqwest: Some(reqwest),
+            cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn get_text(&self, url: &str) -> Result<String> {
+        let now = Utc::now();
+        if let Some((at, body)) = self
+            .cache
+            .lock()
+            .expect("events cache poisoned")
+            .get(url)
+            .cloned()
+            && (now - at)
+                .to_std()
+                .is_ok_and(|elapsed| elapsed < Duration::from_secs(600))
+        {
+            return Ok(body);
+        }
+        let body = self.http.get_text(url).await?;
+        self.cache
+            .lock()
+            .expect("events cache poisoned")
+            .insert(url.to_string(), (Utc::now(), body.clone()));
+        Ok(body)
     }
 
     /// Load every compiled-in source. `days` is the requested listing window
@@ -122,7 +203,7 @@ impl Client {
         let mut warnings: Vec<String> = Vec::new();
 
         #[cfg(feature = "source-lcsd")]
-        match crate::sources::lcsd::load(&self.http).await {
+        match crate::sources::lcsd::load(self).await {
             Ok((mut source_events, source_venues)) => {
                 events.append(&mut source_events);
                 venues = source_venues;
@@ -130,40 +211,52 @@ impl Client {
             Err(error) => warnings.push(format!("lcsd: {error:#}")),
         }
 
-        #[cfg(feature = "source-popticket")]
-        match crate::sources::popticket::load(&self.http, days).await {
-            Ok(mut source_events) => events.append(&mut source_events),
-            Err(error) => warnings.push(format!("popticket: {error:#}")),
+        #[cfg(all(feature = "native", feature = "source-popticket"))]
+        if let Some(http) = &self.reqwest {
+            match crate::sources::popticket::load(http, days).await {
+                Ok(mut source_events) => events.append(&mut source_events),
+                Err(error) => warnings.push(format!("popticket: {error:#}")),
+            }
         }
 
-        #[cfg(feature = "source-partner")]
-        match crate::sources::partner::load(&self.http).await {
-            Ok(mut source_events) => events.append(&mut source_events),
-            Err(error) => warnings.push(format!("partner: {error:#}")),
+        #[cfg(all(feature = "native", feature = "source-partner"))]
+        if let Some(http) = &self.reqwest {
+            match crate::sources::partner::load(http).await {
+                Ok(mut source_events) => events.append(&mut source_events),
+                Err(error) => warnings.push(format!("partner: {error:#}")),
+            }
         }
 
-        #[cfg(feature = "source-taikwun")]
-        match crate::sources::venues::taikwun::load(&self.http).await {
-            Ok(mut source_events) => events.append(&mut source_events),
-            Err(error) => warnings.push(format!("taikwun: {error:#}")),
+        #[cfg(all(feature = "native", feature = "source-taikwun"))]
+        if let Some(http) = &self.reqwest {
+            match crate::sources::venues::taikwun::load(http).await {
+                Ok(mut source_events) => events.append(&mut source_events),
+                Err(error) => warnings.push(format!("taikwun: {error:#}")),
+            }
         }
 
-        #[cfg(feature = "source-awe")]
-        match crate::sources::venues::awe::load(&self.http).await {
-            Ok(mut source_events) => events.append(&mut source_events),
-            Err(error) => warnings.push(format!("awe: {error:#}")),
+        #[cfg(all(feature = "native", feature = "source-awe"))]
+        if let Some(http) = &self.reqwest {
+            match crate::sources::venues::awe::load(http).await {
+                Ok(mut source_events) => events.append(&mut source_events),
+                Err(error) => warnings.push(format!("awe: {error:#}")),
+            }
         }
 
-        #[cfg(feature = "source-mplus")]
-        match crate::sources::venues::mplus::load(&self.http).await {
-            Ok(mut source_events) => events.append(&mut source_events),
-            Err(error) => warnings.push(format!("mplus: {error:#}")),
+        #[cfg(all(feature = "native", feature = "source-mplus"))]
+        if let Some(http) = &self.reqwest {
+            match crate::sources::venues::mplus::load(http).await {
+                Ok(mut source_events) => events.append(&mut source_events),
+                Err(error) => warnings.push(format!("mplus: {error:#}")),
+            }
         }
 
-        #[cfg(feature = "source-livenation")]
-        match crate::sources::venues::livenation::load(&self.http).await {
-            Ok(mut source_events) => events.append(&mut source_events),
-            Err(error) => warnings.push(format!("livenation: {error:#}")),
+        #[cfg(all(feature = "native", feature = "source-livenation"))]
+        if let Some(http) = &self.reqwest {
+            match crate::sources::venues::livenation::load(http).await {
+                Ok(mut source_events) => events.append(&mut source_events),
+                Err(error) => warnings.push(format!("livenation: {error:#}")),
+            }
         }
 
         if events.is_empty() && !warnings.is_empty() {

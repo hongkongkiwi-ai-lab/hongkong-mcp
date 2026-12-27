@@ -1,18 +1,11 @@
 //! `hkevents` — LCSD cultural programmes CLI and MCP server.
 
-mod api;
-mod http;
-mod mcp;
-mod proxy;
-mod render;
-mod sources;
-mod update;
-
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
+use hongkong_events_skill::{api, http, mcp, proxy, render, update};
 
 use api::{Client, Filter};
 

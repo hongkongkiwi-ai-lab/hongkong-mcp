@@ -87,11 +87,11 @@ struct DatesRaw {
     dates: Vec<String>,
 }
 
-pub async fn load(http: &reqwest::Client) -> Result<(Vec<Event>, Vec<Venue>)> {
-    let (events_xml, dates_xml, venues_xml) = tokio::try_join!(
-        text(http, "events.xml"),
-        text(http, "eventDates.xml"),
-        text(http, "venues.xml")
+pub async fn load(client: &crate::api::Client) -> Result<(Vec<Event>, Vec<Venue>)> {
+    let (events_xml, dates_xml, venues_xml) = futures::try_join!(
+        text(client, "events.xml"),
+        text(client, "eventDates.xml"),
+        text(client, "venues.xml")
     )?;
     let events_doc: EventsDoc =
         quick_xml::de::from_str(&events_xml).context("parsing LCSD events.xml")?;
@@ -171,15 +171,9 @@ pub async fn load(http: &reqwest::Client) -> Result<(Vec<Event>, Vec<Venue>)> {
     Ok((events, venues))
 }
 
-async fn text(http: &reqwest::Client, path: &str) -> Result<String> {
+async fn text(client: &crate::api::Client, path: &str) -> Result<String> {
     let url = format!("{BASE}/{path}");
-    let response = http.get(&url).send().await?;
-    let status = response.status();
-    let body = response.text().await?;
-    if !status.is_success() {
-        anyhow::bail!("{url} returned HTTP {status}");
-    }
-    Ok(body)
+    client.get_text(&url).await
 }
 
 pub(crate) fn dates_from_text(text: &str) -> Vec<NaiveDate> {

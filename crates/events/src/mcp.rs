@@ -1,5 +1,6 @@
 //! MCP over stdio for Hong Kong event sources.
 
+#[cfg(feature = "native")]
 use std::io::{BufRead, Write};
 
 use anyhow::{Result, bail};
@@ -11,6 +12,7 @@ use crate::api::{self, Client, Filter};
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 
+#[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
@@ -36,7 +38,7 @@ pub async fn serve(client: Client) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
+pub async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
@@ -255,7 +257,7 @@ fn success(id: Option<Value>, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-pub(crate) fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
+pub fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
