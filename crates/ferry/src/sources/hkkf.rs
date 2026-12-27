@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::api::{
-    Client, EtaReport, Route, Sailing, TimetableReport, TimetableRow, normalize_time,
+    Client, EtaReport, HttpBackend, Route, Sailing, TimetableReport, TimetableRow, normalize_time,
 };
 
 const BASE: &str = "https://www.hkkfeta.com/opendata";
@@ -45,7 +45,7 @@ pub(crate) struct HkkfSailing {
     pub(crate) eta: String,
 }
 
-pub async fn routes(client: &Client) -> Result<Vec<Route>> {
+pub async fn routes<H: HttpBackend>(client: &Client<H>) -> Result<Vec<Route>> {
     let body = client
         .text(
             &format!("{BASE}/route/"),
@@ -67,7 +67,11 @@ pub async fn routes(client: &Client) -> Result<Vec<Route>> {
         .collect())
 }
 
-pub async fn eta(client: &Client, route: &Route, direction: Option<&str>) -> Result<EtaReport> {
+pub async fn eta<H: HttpBackend>(
+    client: &Client<H>,
+    route: &Route,
+    direction: Option<&str>,
+) -> Result<EtaReport> {
     let direction = direction.unwrap_or("outbound");
     let url = format!("{BASE}/eta/{}/{direction}", route.id);
     let body = client
@@ -103,8 +107,8 @@ pub(crate) fn parse_hkkf_timetable(body: &str) -> Result<Vec<TimetableRow>> {
     parse_timetable(body)
 }
 
-pub async fn timetable(
-    client: &Client,
+pub async fn timetable<H: HttpBackend>(
+    client: &Client<H>,
     route: &Route,
     direction: Option<&str>,
 ) -> Result<TimetableReport> {

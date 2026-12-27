@@ -15,8 +15,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use crate::api::Client;
-use crate::mcp;
+use hongkong_ferry_skill::api::Client;
+use hongkong_ferry_skill::mcp;
 
 const MAX_BODY: usize = 1024 * 1024;
 

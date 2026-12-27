@@ -1,17 +1,14 @@
 //! `hkferry` — Hong Kong ferry ETAs and timetables CLI and MCP server.
 
-mod api;
-mod mcp;
 mod mcp_http;
-mod proxy;
 mod render;
-mod sources;
 mod update;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use api::{Client, Operator};
+use hongkong_ferry_skill::api::{self, Client, Operator};
+use hongkong_ferry_skill::{mcp, proxy};
 
 #[derive(Parser)]
 #[command(

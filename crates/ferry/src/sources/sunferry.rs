@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::api::{
-    Client, EtaReport, Route, Sailing, TimetableReport, TimetableRow, normalize_time,
+    Client, EtaReport, HttpBackend, Route, Sailing, TimetableReport, TimetableRow, normalize_time,
 };
 
 const BASE: &str = "https://www.sunferry.com.hk/eta";
@@ -85,7 +85,7 @@ pub(crate) fn sun_routes() -> Vec<Route> {
     routes()
 }
 
-pub async fn eta(client: &Client, route: &Route) -> Result<EtaReport> {
+pub async fn eta<H: HttpBackend>(client: &Client<H>, route: &Route) -> Result<EtaReport> {
     let url = format!("{BASE}/?route={}", route.id);
     let body = client
         .text(&url, std::time::Duration::from_secs(30))
@@ -115,8 +115,8 @@ pub async fn eta(client: &Client, route: &Route) -> Result<EtaReport> {
     })
 }
 
-pub async fn timetable(
-    client: &Client,
+pub async fn timetable<H: HttpBackend>(
+    client: &Client<H>,
     route: &Route,
     _direction: Option<&str>,
 ) -> Result<TimetableReport> {

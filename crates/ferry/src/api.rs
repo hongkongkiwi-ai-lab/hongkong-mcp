@@ -5,11 +5,15 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "native")]
+use anyhow::Context;
+use anyhow::{Result, bail};
+use async_trait::async_trait;
 use chrono::{NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
+use web_time::Instant;
 
 /// Operators this skill knows how to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +95,20 @@ pub struct TimetableReport {
     pub rows: Vec<TimetableRow>,
 }
 
-/// Cached ferry client.
-pub struct Client {
-    http: reqwest::Client,
-    cache: Mutex<HashMap<String, (Instant, String)>>,
+/// Transport abstraction for fetching ferry API and timetable endpoints.
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(&self, url: &str) -> Result<String>;
 }
 
-impl Client {
+/// Default native HTTP backend powered by `reqwest`.
+#[cfg(feature = "native")]
+pub struct ReqwestBackend {
+    http: reqwest::Client,
+}
+
+#[cfg(feature = "native")]
+impl ReqwestBackend {
     pub fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(concat!(
@@ -109,10 +120,56 @@ impl Client {
         let http = crate::proxy::apply_proxy(builder)
             .map_err(anyhow::Error::msg)?
             .build()?;
-        Ok(Self {
+        Ok(Self { http })
+    }
+}
+
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(&self, url: &str) -> Result<String> {
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("requesting {url}"))?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            bail!("{url} returned HTTP {status}: {body}");
+        }
+        Ok(body)
+    }
+}
+
+/// Cached ferry client.
+#[cfg(feature = "native")]
+pub struct Client<H: HttpBackend = ReqwestBackend> {
+    http: H,
+    cache: Mutex<HashMap<String, (Instant, String)>>,
+}
+
+/// Cached ferry client.
+#[cfg(not(feature = "native"))]
+pub struct Client<H: HttpBackend> {
+    http: H,
+    cache: Mutex<HashMap<String, (Instant, String)>>,
+}
+
+#[cfg(feature = "native")]
+impl Client<ReqwestBackend> {
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_backend(ReqwestBackend::new()?))
+    }
+}
+
+impl<H: HttpBackend> Client<H> {
+    pub fn with_backend(http: H) -> Self {
+        Self {
             http,
             cache: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     // Used by the compiled-in operator modules.
@@ -128,17 +185,7 @@ impl Client {
         {
             return Ok(body);
         }
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("requesting {url}"))?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            bail!("{url} returned HTTP {status}: {body}");
-        }
+        let body = self.http.get_text(url).await?;
         if body.trim_start().starts_with("<!DOCTYPE") || body.trim_start().starts_with("<html") {
             bail!("{url} returned an HTML page instead of ferry data");
         }

@@ -1,15 +1,17 @@
-//! MCP over stdio for ferry routes, ETAs and timetables.
+//! MCP JSON-RPC dispatch and stdio transport for ferry routes, ETAs and timetables.
 
+#[cfg(feature = "native")]
 use std::io::{BufRead, Write};
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::api::{self, Client, Operator};
+use crate::api::{self, Client, HttpBackend, Operator};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 
+#[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
@@ -35,7 +37,7 @@ pub async fn serve(client: Client) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
+pub async fn dispatch<H: HttpBackend>(client: &Client<H>, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
@@ -121,7 +123,11 @@ fn tools() -> Value {
     ]})
 }
 
-async fn call(client: &Client, id: Option<Value>, params: Option<&Value>) -> Value {
+async fn call<H: HttpBackend>(
+    client: &Client<H>,
+    id: Option<Value>,
+    params: Option<&Value>,
+) -> Value {
     let Some(params) = params else {
         return error_response(id, -32602, "missing params");
     };
@@ -223,7 +229,7 @@ fn success(id: Option<Value>, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-pub(crate) fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
+pub fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
