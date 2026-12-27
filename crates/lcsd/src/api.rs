@@ -6,8 +6,11 @@
 //! occupancy and booking data are live.
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+#[cfg(feature = "native")]
 use reqwest::Client as HttpClient;
 use serde_json::Value;
+#[cfg(feature = "native")]
 use std::time::Duration;
 
 use crate::catalogue::Layer;
@@ -44,23 +47,25 @@ pub const CKAN_SEARCH: &str = "https://data.gov.hk/en-data/api/3/action/package_
 /// Sports with a verified SmartPLAY availability feed.
 pub const SPORTS: &[&str] = &["tennis", "badminton", "basketball", "volleyball"];
 
+#[cfg(feature = "native")]
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/126.0 Safari/537.36 hklcsd-skill";
 
-/// A configured LCSD HTTP client.
+/// Transport abstraction for fetching LCSD, EPD, CSDI and SmartPLAY endpoints.
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_bytes(&self, url: &str) -> Result<Vec<u8>>;
+}
+
+/// Default native HTTP backend powered by `reqwest`.
+#[cfg(feature = "native")]
 #[derive(Debug, Clone)]
-pub struct Client {
+pub struct ReqwestBackend {
     http: HttpClient,
 }
 
-impl Client {
-    /// Build a client with a browser-like user agent and a 30 second timeout.
-    ///
-    /// Two relaxations are deliberate: the live pool-occupancy host replies with
-    /// obsolete folded (multi-line) and otherwise non-conforming headers, which
-    /// hyper rejects by default, and LCSD's own pages refuse a bare `reqwest`
-    /// user agent at the WAF. Without both, `pools` fails with "invalid HTTP
-    /// header parsed".
+#[cfg(feature = "native")]
+impl ReqwestBackend {
     pub fn new() -> Result<Self> {
         let builder = HttpClient::builder()
             .user_agent(USER_AGENT)
@@ -74,8 +79,12 @@ impl Client {
             .context("building the HTTP client")?;
         Ok(Self { http })
     }
+}
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let response = self
             .http
             .get(url)
@@ -91,6 +100,44 @@ impl Client {
             .await
             .with_context(|| format!("reading the body of {url}"))?
             .to_vec())
+    }
+}
+
+/// A configured LCSD HTTP client.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone)]
+pub struct Client<H: HttpBackend = ReqwestBackend> {
+    http: H,
+}
+
+/// A configured LCSD HTTP client.
+#[cfg(not(feature = "native"))]
+#[derive(Debug, Clone)]
+pub struct Client<H: HttpBackend> {
+    http: H,
+}
+
+#[cfg(feature = "native")]
+impl Client<ReqwestBackend> {
+    /// Build a client with a browser-like user agent and a 30 second timeout.
+    ///
+    /// Two relaxations are deliberate: the live pool-occupancy host replies with
+    /// obsolete folded (multi-line) and otherwise non-conforming headers, which
+    /// hyper rejects by default, and LCSD's own pages refuse a bare `reqwest`
+    /// user agent at the WAF. Without both, `pools` fails with "invalid HTTP
+    /// header parsed".
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_backend(ReqwestBackend::new()?))
+    }
+}
+
+impl<H: HttpBackend> Client<H> {
+    pub fn with_backend(http: H) -> Self {
+        Self { http }
+    }
+
+    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+        self.http.get_bytes(url).await
     }
 
     async fn get_text(&self, url: &str) -> Result<String> {

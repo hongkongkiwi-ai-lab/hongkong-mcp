@@ -5,21 +5,27 @@
 //! returns `isError: true` inside a successful result rather than a protocol error,
 //! so an LCSD outage never looks like a broken server.
 
+#[cfg(feature = "native")]
 use std::io::{BufRead, Write};
+#[cfg(feature = "native")]
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+#[cfg(feature = "native")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "native")]
 use tokio::net::TcpStream;
 
-use crate::api::{self, Client};
+use crate::api::{self, Client, HttpBackend};
 use crate::catalogue::{self, Group};
 use crate::model::{Lang, Origin};
 use crate::queries::{self, FacilityFilter, ProgrammeFilter};
 use crate::render;
 
+#[cfg(feature = "native")]
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+#[cfg(feature = "native")]
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -27,6 +33,7 @@ const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 pub const SERVER_NAME: &str = "hongkong-lcsd-skill";
 
 /// Serve MCP over stdio until EOF.
+#[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
@@ -56,6 +63,7 @@ pub async fn serve(client: Client) -> Result<()> {
 ///
 /// Building it inside an async context would panic with "Cannot start a runtime
 /// from within a runtime", which is a real MCP failure mode.
+#[cfg(feature = "native")]
 pub fn serve_blocking(client: Client) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -64,6 +72,7 @@ pub fn serve_blocking(client: Client) -> Result<()> {
 }
 
 /// Serve MCP's streamable HTTP transport at `POST /mcp` and health probe at `GET /health`.
+#[cfg(feature = "native")]
 pub async fn serve_http(client: Client, address: &str, token: Option<String>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
@@ -92,6 +101,7 @@ pub async fn serve_http(client: Client, address: &str, token: Option<String>) ->
     }
 }
 
+#[cfg(feature = "native")]
 struct HttpRequest {
     method: String,
     path: String,
@@ -99,6 +109,7 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+#[cfg(feature = "native")]
 impl HttpRequest {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -108,6 +119,7 @@ impl HttpRequest {
     }
 }
 
+#[cfg(feature = "native")]
 async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>) -> Result<()> {
     let request = match read_http_request(&mut stream).await {
         Ok(request) => request,
@@ -273,6 +285,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
     Ok(())
 }
 
+#[cfg(feature = "native")]
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -337,12 +350,14 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     })
 }
 
+#[cfg(feature = "native")]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
 }
 
+#[cfg(feature = "native")]
 fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     if provided.len() != expected.len() {
         return false;
@@ -354,6 +369,7 @@ fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     difference == 0
 }
 
+#[cfg(feature = "native")]
 fn bearer_matches(header: Option<&str>, token: &str) -> bool {
     let Some((scheme, value)) = header.and_then(|value| value.split_once(' ')) else {
         return false;
@@ -364,6 +380,7 @@ fn bearer_matches(header: Option<&str>, token: &str) -> bool {
     constant_time_eq(value.trim().as_bytes(), token.as_bytes())
 }
 
+#[cfg(feature = "native")]
 fn auth_matches(authorization: Option<&str>, api_key: Option<&str>, expected: &str) -> bool {
     if bearer_matches(authorization, expected) {
         return true;
@@ -373,6 +390,7 @@ fn auth_matches(authorization: Option<&str>, api_key: Option<&str>, expected: &s
         .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
 }
 
+#[cfg(feature = "native")]
 fn allowed_origin(origin: &str) -> bool {
     let Some((_, authority)) = origin.split_once("://") else {
         return false;
@@ -387,6 +405,7 @@ fn allowed_origin(origin: &str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
+#[cfg(feature = "native")]
 async fn respond(
     stream: &mut TcpStream,
     status: u16,
@@ -418,7 +437,7 @@ async fn respond(
     Ok(())
 }
 
-async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
+pub async fn dispatch<H: HttpBackend>(client: &Client<H>, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
@@ -606,7 +625,11 @@ pub fn tools() -> Value {
     ]})
 }
 
-async fn call(client: &Client, id: Option<Value>, params: Option<&Value>) -> Value {
+async fn call<H: HttpBackend>(
+    client: &Client<H>,
+    id: Option<Value>,
+    params: Option<&Value>,
+) -> Value {
     let name = params
         .and_then(|params| params.get("name"))
         .and_then(Value::as_str)
@@ -666,7 +689,11 @@ fn bool_arg(arguments: &Value, key: &str) -> bool {
 }
 
 /// Run one tool by name. Public so tests can exercise the handlers offline.
-pub async fn run(client: &Client, name: &str, arguments: &Value) -> Result<String> {
+pub async fn run<H: HttpBackend>(
+    client: &Client<H>,
+    name: &str,
+    arguments: &Value,
+) -> Result<String> {
     let lang = lang_from(arguments);
     match name {
         "hk_lcsd_layers" => {
@@ -877,8 +904,8 @@ fn render_beach_attendance(rows: &[crate::model::BeachAttendance], limit: usize)
 }
 
 /// Accept either a beach name or an EPD report code.
-async fn resolve_beach(
-    client: &Client,
+async fn resolve_beach<H: HttpBackend>(
+    client: &Client<H>,
     name_or_code: &str,
     lang: Lang,
 ) -> Result<(String, String)> {
@@ -918,7 +945,7 @@ pub fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
 

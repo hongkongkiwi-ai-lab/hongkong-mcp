@@ -13,6 +13,7 @@ pub mod lang;
 pub mod mcp;
 pub mod model;
 pub mod parse;
+#[cfg(feature = "native")]
 pub mod proxy;
 pub mod queries;
 pub mod render;

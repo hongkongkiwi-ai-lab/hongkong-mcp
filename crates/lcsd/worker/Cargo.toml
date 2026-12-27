@@ -1,0 +1,23 @@
+[package]
+name = "hongkong-lcsd-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Cloudflare Workers MCP endpoint for Hong Kong LCSD beaches, pools, parks and leisure facilities"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+hklcsd = { package = "hongkong-lcsd-skill", path = "..", default-features = false }
+futures = "0.3"
+serde_json = "1"
+wasm-bindgen-futures = "0.4"
+worker = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
