@@ -1,11 +1,16 @@
-# hongkong-lcsd-skill
+![Hong Kong  /  Leisure · Pools and beaches](.github/readme.svg)
 
-Hong Kong LCSD facilities — beaches, swimming pools, parks, pitches, venues and
-SmartPLAY bookings — as a CLI and an MCP server.
+# Hong Kong Leisure Facilities
+
+**Find an open public pool, check how much capacity is left and look up beach advisories before a swim.**
+
+`hklcsd` · Rust CLI and MCP server · [Install](#install) · [Facilities](#what-you-can-ask-it) · [Data notes](#data-notes) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
 
 No API key, no account. Every command reads an official endpoint: the LCSD
 `datagovhk` facility files, data.gov.hk's CKAN API, the CSDI spatial portal, the
 EPD beach grading feed and SmartPLAY's live availability.
+
+Sample output
 
 ```console
 $ hklcsd pools --open
@@ -20,7 +25,7 @@ Morrison Hill Swimming Pool                  Wan Chai              900     71   
 ## Install
 
 ```sh
-sh scripts/install.sh          # downloads the release asset for this platform
+HKLCSD_REPO=hongkongkiwi-ai-lab/hongkong-lcsd-skill sh scripts/install.sh          # downloads the release asset for this platform
 ```
 
 Or build it:
