@@ -95,28 +95,50 @@ For Claude Code, Claude Desktop, Cursor or any stdio MCP client, use the same co
 The HTTP binary exposes the same 15 tools over Streamable HTTP at `/mcp`, with a `/health` endpoint:
 
 ```bash
-MTR_HTTP_ADDR=0.0.0.0:8080 MTR_MCP_API_KEY="$SECRET" mtr-hk-mcp-http
+mtr-hk-mcp-http --host 0.0.0.0 --port 8080 --api-key "$SECRET"
+# or via environment variables:
+MTR_HTTP_ADDR=0.0.0.0:8080 MCP_API_KEY="$SECRET" mtr-hk-mcp-http
 ```
 
 ```bash
 claude mcp add --transport http mtr-hk http://localhost:8080/mcp
 ```
 
-The `/mcp` endpoint returns JSON or SSE-framed responses depending on the client. Set `MTR_MCP_API_KEY` (or `MTR_API_KEY` / `MTR_AUTH_TOKEN`) to require `Authorization: Bearer <key>` or `X-API-Key: <key>`; `/health` stays public. Without a key there is no authentication, so do not expose it directly to the public internet.
+The `/mcp` endpoint returns JSON or SSE-framed responses depending on the client. Set `--api-key` or `MCP_API_KEY` (also accepts `MTR_MCP_API_KEY`, `MTR_API_KEY`, or `MTR_AUTH_TOKEN`) to require `Authorization: Bearer <key>` or `X-API-Key: <key>`; `/health` stays public. Without a key there is no authentication, so do not expose it directly to the public internet.
 
-### Containers
+### Proxy Configuration
 
-Build one image containing the CLI and both MCP transports:
+All three native binaries (`mtr-hk`, `mtr-hk-mcp`, `mtr-hk-mcp-http`) support unified outbound HTTP, HTTPS, and SOCKS5 (`http://`, `https://`, `socks5://`, `socks5h://`, with optional `user:pass@host:port` credentials) proxy routing.
+
+Precedence (highest to lowest):
+1. CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (override all proxy environment variables).
+2. `MCP_PROXY` (routes all schemes).
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY` (case-insensitive; uppercase checked before lowercase).
+
+Examples:
+
+```bash
+mtr-hk --proxy socks5h://127.0.0.1:1080 --no-proxy "localhost,127.0.0.1" status
+mtr-hk-mcp --proxy http://127.0.0.1:8080
+mtr-hk-mcp-http --host 0.0.0.0 --port 8080 --proxy socks5h://user:pass@127.0.0.1:1080
+```
+
+When both a CLI flag (`--proxy` or `--no-proxy`) and any corresponding proxy environment variable are set, a warning listing the overridden variable names is printed to `stderr` (never `stdout`, preserving MCP stdio JSON-RPC framing). Any credentials in the proxy URL are redacted (`***`) before logging.
+
+### Containers (Docker & Apple Container)
+
+Build a multi-arch OCI image (`linux/amd64`, `linux/arm64`) containing the CLI (`mtr-hk`), stdio MCP server (`mtr-hk-mcp`), and Streamable HTTP MCP server (`mtr-hk-mcp-http`):
 
 ```bash
 docker build -t mtr-hk-mcp .
-docker run --rm -p 8080:8080 mtr-hk-mcp
+docker run --rm -p 8080:8080 -e MCP_API_KEY="$SECRET" mtr-hk-mcp
 ```
 
-Run the stdio server instead:
+Run the stdio server or CLI instead:
 
 ```bash
 docker run --rm -i --entrypoint mtr-hk-mcp mtr-hk-mcp
+docker run --rm --entrypoint mtr-hk mtr-hk-mcp status
 ```
 
 Or use Compose:
@@ -129,11 +151,11 @@ Apple's `container` runtime uses the same OCI image:
 
 ```bash
 container build -t mtr-hk-mcp .
-container run --rm -p 8080:8080 mtr-hk-mcp
+container run --rm -p 8080:8080 -e MCP_API_KEY="$SECRET" mtr-hk-mcp
 container run --rm -i --entrypoint mtr-hk-mcp mtr-hk-mcp
 ```
 
-The image defaults to the HTTP server on port 8080. It runs as a non-root user and includes a `/health` check.
+The image defaults to `mtr-hk-mcp-http` on port `8080` (pass `--host`, `--port`, `--api-key`, `--proxy`, or `--no-proxy` as container arguments). It runs as a non-root user (`mtr`) and includes a `/health` check.
 
 ### Cloudflare Workers (pure WASM)
 

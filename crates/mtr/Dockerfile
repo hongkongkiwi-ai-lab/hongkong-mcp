@@ -18,7 +18,8 @@ COPY --from=builder /app/target/release/mtr-hk-mcp /usr/local/bin/mtr-hk-mcp
 COPY --from=builder /app/target/release/mtr-hk-mcp-http /usr/local/bin/mtr-hk-mcp-http
 
 ENV MTR_HTTP_ADDR=0.0.0.0:8080
-# Set MTR_MCP_API_KEY to require a bearer token / X-API-Key on /mcp.
+# Set MCP_API_KEY (or MTR_MCP_API_KEY) to require a bearer token / X-API-Key on /mcp.
+# Extra flags (--host, --port, --api-key, --proxy, --no-proxy) can be passed as container args.
 EXPOSE 8080
 
 USER mtr
@@ -27,4 +28,5 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 
 # Default to remote HTTP/SSE MCP. For stdio, override the entrypoint:
 #   docker run --rm -i --entrypoint mtr-hk-mcp mtr-hk-mcp
+#   container run --rm -i --entrypoint mtr-hk-mcp mtr-hk-mcp
 ENTRYPOINT ["mtr-hk-mcp-http"]

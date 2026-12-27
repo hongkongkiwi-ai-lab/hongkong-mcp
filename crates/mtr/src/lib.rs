@@ -17,6 +17,8 @@ pub mod model;
 pub mod network;
 pub mod next_train;
 #[cfg(feature = "native")]
+pub mod proxy;
+#[cfg(feature = "native")]
 pub mod server;
 pub mod services;
 pub mod status;

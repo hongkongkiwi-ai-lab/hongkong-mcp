@@ -14,6 +14,12 @@ struct Cli {
     /// Print raw JSON instead of the human-readable summary.
     #[arg(long, global = true)]
     json: bool,
+    /// Proxy URL (http, https, socks5, socks5h) overriding all proxy env vars.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated hosts/domains to bypass proxy, overriding NO_PROXY.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -129,6 +135,7 @@ enum Output {
 }
 
 async fn execute(cli: Cli) -> Result<()> {
+    crate::proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     let command = match cli.command {
         Command::Update { check, force } => return crate::update::run(check, force),
         command => command,

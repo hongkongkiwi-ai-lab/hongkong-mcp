@@ -636,16 +636,91 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn configured_api_key() -> Option<String> {
-    ["MTR_MCP_API_KEY", "MTR_API_KEY", "MTR_AUTH_TOKEN"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok())
-        .filter(|value| !value.trim().is_empty())
+    [
+        "MCP_API_KEY",
+        "MTR_MCP_API_KEY",
+        "MTR_API_KEY",
+        "MTR_AUTH_TOKEN",
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok())
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty())
+}
+
+/// Resolve the HTTP bind address from CLI flags (`--host`, `--port`) and
+/// environment variables (`MTR_HTTP_ADDR`, `PORT`).
+pub fn resolve_http_addr(host: Option<&str>, port: Option<u16>) -> Result<SocketAddr> {
+    resolve_http_addr_from_sources(host, port, |name| std::env::var(name).ok())
+}
+
+fn resolve_http_addr_from_sources<F>(
+    host: Option<&str>,
+    port: Option<u16>,
+    lookup: F,
+) -> Result<SocketAddr>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env_addr = lookup("MTR_HTTP_ADDR")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if host.is_none() && port.is_none() {
+        if let Some(raw) = env_addr {
+            return raw
+                .parse::<SocketAddr>()
+                .map_err(|error| anyhow::anyhow!("invalid MTR_HTTP_ADDR {raw:?}: {error}"));
+        }
+        let default_port = match lookup("PORT")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => raw
+                .parse::<u16>()
+                .map_err(|error| anyhow::anyhow!("invalid PORT {raw:?}: {error}"))?,
+            None => 8080,
+        };
+        return Ok(SocketAddr::from(([0, 0, 0, 0], default_port)));
+    }
+
+    let base_addr: SocketAddr = if let Some(raw) = env_addr {
+        raw.parse::<SocketAddr>()
+            .map_err(|error| anyhow::anyhow!("invalid MTR_HTTP_ADDR {raw:?}: {error}"))?
+    } else {
+        let default_port = match lookup("PORT")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => raw
+                .parse::<u16>()
+                .map_err(|error| anyhow::anyhow!("invalid PORT {raw:?}: {error}"))?,
+            None => 8080,
+        };
+        SocketAddr::from(([0, 0, 0, 0], default_port))
+    };
+
+    let resolved_ip: std::net::IpAddr = match host.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("localhost") => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        Some(raw) => raw
+            .parse::<std::net::IpAddr>()
+            .map_err(|error| anyhow::anyhow!("invalid --host {raw:?}: {error}"))?,
+        None => base_addr.ip(),
+    };
+    let resolved_port = port.unwrap_or_else(|| base_addr.port());
+    Ok(SocketAddr::new(resolved_ip, resolved_port))
 }
 
 /// Serve MCP over the Streamable HTTP transport. The same endpoint accepts
 /// JSON responses and server-sent event streams, so remote clients that use
 /// either HTTP or SSE framing can connect.
 pub async fn run_http(addr: SocketAddr) -> Result<()> {
+    run_http_with_api_key(addr, None).await
+}
+
+/// Serve MCP over the Streamable HTTP transport with an optional CLI `--api-key`
+/// that overrides `MCP_API_KEY` / `MTR_MCP_API_KEY` / `MTR_API_KEY` / `MTR_AUTH_TOKEN`.
+pub async fn run_http_with_api_key(addr: SocketAddr, api_key: Option<String>) -> Result<()> {
     let app = App::new()?;
     let service = StreamableHttpService::new(
         move || Ok(MtrServer::new(app.clone())),
@@ -653,9 +728,11 @@ pub async fn run_http(addr: SocketAddr) -> Result<()> {
         StreamableHttpServerConfig::default(),
     );
 
-    let auth = AuthConfig {
-        key: configured_api_key(),
-    };
+    let key = api_key
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(configured_api_key);
+    let auth = AuthConfig { key };
     if auth.key.is_some() {
         eprintln!("mtr-hk MCP: API-key authentication enabled");
     }
@@ -677,16 +754,14 @@ pub async fn run_http(addr: SocketAddr) -> Result<()> {
 }
 
 pub async fn run_http_from_env() -> Result<()> {
-    let raw = std::env::var("MTR_HTTP_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    let addr = raw
-        .parse::<SocketAddr>()
-        .map_err(|error| anyhow::anyhow!("invalid MTR_HTTP_ADDR {raw:?}: {error}"))?;
-    run_http(addr).await
+    let addr = resolve_http_addr(None, None)?;
+    run_http_with_api_key(addr, None).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use super::{constant_time_eq, resolve_http_addr_from_sources};
+    use std::net::SocketAddr;
 
     #[test]
     fn compares_api_keys_without_early_exit() {
@@ -694,5 +769,29 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
         assert!(!constant_time_eq(b"", b"secret"));
+    }
+
+    #[test]
+    fn resolves_http_addr_from_flags_and_env() {
+        let addr = resolve_http_addr_from_sources(None, None, |_| None).unwrap();
+        assert_eq!(addr, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+
+        let addr = resolve_http_addr_from_sources(Some("127.0.0.1"), Some(9000), |_| None).unwrap();
+        assert_eq!(addr, "127.0.0.1:9000".parse::<SocketAddr>().unwrap());
+
+        let addr = resolve_http_addr_from_sources(Some("localhost"), Some(3000), |_| None).unwrap();
+        assert_eq!(addr, "127.0.0.1:3000".parse::<SocketAddr>().unwrap());
+
+        let addr = resolve_http_addr_from_sources(None, Some(9090), |k| {
+            (k == "MTR_HTTP_ADDR").then(|| "127.0.0.1:8080".to_string())
+        })
+        .unwrap();
+        assert_eq!(addr, "127.0.0.1:9090".parse::<SocketAddr>().unwrap());
+
+        let addr = resolve_http_addr_from_sources(None, None, |k| {
+            (k == "PORT").then(|| "7070".to_string())
+        })
+        .unwrap();
+        assert_eq!(addr, "0.0.0.0:7070".parse::<SocketAddr>().unwrap());
     }
 }

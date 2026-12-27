@@ -84,10 +84,11 @@ pub struct HttpClient {
 #[cfg(feature = "native")]
 impl HttpClient {
     pub fn new(timeout: std::time::Duration, user_agent: String) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .timeout(timeout)
-            .user_agent(&user_agent)
-            .build()?;
+            .user_agent(&user_agent);
+        let builder = crate::proxy::apply_proxy(builder).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let client = builder.build()?;
         Ok(Self { client, user_agent })
     }
 
