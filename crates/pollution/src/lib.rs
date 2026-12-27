@@ -35,11 +35,13 @@ pub mod epd_app;
 pub mod error;
 pub mod http;
 pub mod mcp;
+#[cfg(feature = "native")]
 pub mod mcp_http;
 pub mod model;
 pub mod parse;
 pub mod pollutants;
 pub mod praise;
+#[cfg(feature = "native")]
 pub mod proxy;
 pub mod radiation;
 pub mod recycling;
@@ -126,11 +128,24 @@ pub fn rfc1123_from_unix(seconds: i64) -> String {
     )
 }
 
+/// Current Unix time in milliseconds.
+#[must_use]
+pub(crate) fn now_unix_millis() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0)
+    }
+}
+
 fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
+    now_unix_millis().div_euclid(1_000)
 }
 
 fn format_hkt(unix_seconds: i64) -> String {

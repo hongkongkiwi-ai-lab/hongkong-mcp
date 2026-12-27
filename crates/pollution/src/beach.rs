@@ -212,10 +212,11 @@ fn grade_name(grade: &str, status: &str, desc: &str) -> String {
 ///
 /// Returns [`crate::Error::Http`] for transport failures and
 /// [`crate::Error::Parse`] when the payload is not a FeatureCollection.
-pub fn fetch() -> Result<BeachReport> {
-    let body = http::get_cached(BEACH_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch() -> Result<BeachReport> {
+    let body = http::get_cached(BEACH_URL, CACHE_TTL_SECS).await?;
     let mut report = parse_grading(&body)?;
-    match fetch_ecoli() {
+    match fetch_ecoli().await {
         Ok((url, history)) => {
             for beach in &mut report.beaches {
                 beach.ecoli = history
@@ -247,11 +248,12 @@ pub fn fetch() -> Result<BeachReport> {
 ///
 /// Propagates the same errors as [`fetch`], plus [`Error::Usage`] when `years`
 /// exceeds 10.
-pub fn fetch_with_history(years: u32) -> Result<BeachReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch_with_history(years: u32) -> Result<BeachReport> {
     if years > 10 {
         return Err(Error::usage("--history must be between 0 and 10"));
     }
-    let mut report = fetch()?;
+    let mut report = fetch().await?;
     if years == 0 {
         return Ok(report);
     }
@@ -269,7 +271,7 @@ pub fn fetch_with_history(years: u32) -> Result<BeachReport> {
         let Some(year) = latest.checked_sub(offset) else {
             break;
         };
-        let Ok((_, history)) = read_ecoli_year(year) else {
+        let Ok((_, history)) = read_ecoli_year(year).await else {
             continue;
         };
         for beach in &mut report.beaches {
@@ -281,9 +283,10 @@ pub fn fetch_with_history(years: u32) -> Result<BeachReport> {
     Ok(report)
 }
 
-fn read_ecoli_year(year: u32) -> Result<(String, BTreeMap<String, Vec<EcoliSample>>)> {
+#[maybe_async::maybe_async]
+async fn read_ecoli_year(year: u32) -> Result<(String, BTreeMap<String, Vec<EcoliSample>>)> {
     let url = ecoli_url(u16::try_from(year).unwrap_or(u16::MAX));
-    let body = http::get_cached(&url, ECOLI_CACHE_TTL_SECS)?;
+    let body = http::get_cached(&url, ECOLI_CACHE_TTL_SECS).await?;
     let history = parse_ecoli_csv(&body)?;
     if history.is_empty() {
         return Err(Error::parse(format!("{url} has no sampling rows")));
@@ -394,12 +397,16 @@ fn current_hkt_year() -> u16 {
 }
 
 /// Read the newest usable yearly E. coli file, trying the current year first.
-fn fetch_ecoli() -> Result<(String, BTreeMap<String, Vec<EcoliSample>>)> {
+#[maybe_async::maybe_async]
+async fn fetch_ecoli() -> Result<(String, BTreeMap<String, Vec<EcoliSample>>)> {
     let year = current_hkt_year();
     let mut last_error = None;
     for candidate in [year, year.saturating_sub(1)] {
         let url = ecoli_url(candidate);
-        match http::get_cached(&url, ECOLI_CACHE_TTL_SECS).and_then(|body| parse_ecoli_csv(&body)) {
+        match http::get_cached(&url, ECOLI_CACHE_TTL_SECS)
+            .await
+            .and_then(|body| parse_ecoli_csv(&body))
+        {
             Ok(history) if !history.is_empty() => return Ok((url, history)),
             Ok(_) => last_error = Some(format!("{url} has no sampling rows")),
             Err(error) => last_error = Some(error.to_string()),

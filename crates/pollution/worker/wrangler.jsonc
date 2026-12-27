@@ -1,0 +1,14 @@
+// Run from this directory: npx wrangler deploy
+// Requires worker-build on PATH: cargo install worker-build@0.8.0
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "hkpollution-mcp-worker",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-11-21",
+  "observability": {
+    "enabled": true
+  },
+  "build": {
+    "command": "bash build.sh"
+  }
+}

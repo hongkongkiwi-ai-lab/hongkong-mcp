@@ -56,8 +56,9 @@ pub fn band(index: f64) -> &'static str {
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload carries no parsable reading.
-pub fn fetch() -> Result<UvReport> {
-    let body = http::get_cached(UV_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch() -> Result<UvReport> {
+    let body = http::get_cached(UV_URL, CACHE_TTL_SECS).await?;
     let mut report = parse(&body)?;
     report.fetched_at = now_hkt_iso8601();
     Ok(report)

@@ -82,14 +82,15 @@ impl WatchCheck {
 ///
 /// Returns [`crate::Error::Usage`] when the AQHI threshold is outside 1..=11.
 /// Source failures are reported in [`WatchCheck::errors`], not returned.
-pub fn check(thresholds: &Thresholds) -> Result<WatchCheck> {
+#[maybe_async::maybe_async]
+pub async fn check(thresholds: &Thresholds) -> Result<WatchCheck> {
     if !(1..=11).contains(&thresholds.aqhi) {
         return Err(crate::Error::usage("--aqhi must be between 1 and 11"));
     }
     let mut alerts = Vec::new();
     let mut errors = Vec::new();
 
-    let worst_aqhi = match aqhi::fetch() {
+    let worst_aqhi = match aqhi::fetch().await {
         Ok(report) => {
             let worst = report
                 .stations
@@ -125,7 +126,7 @@ pub fn check(thresholds: &Thresholds) -> Result<WatchCheck> {
     };
 
     let active_red_tides = if thresholds.red_tide {
-        match redtide::fetch(30) {
+        match redtide::fetch(30).await {
             Ok(report) => {
                 if report.active > 0 {
                     alerts.push(Alert {
@@ -153,7 +154,7 @@ pub fn check(thresholds: &Thresholds) -> Result<WatchCheck> {
     };
 
     let elevated_radiation = if thresholds.radiation {
-        match radiation::fetch() {
+        match radiation::fetch().await {
             Ok(report) => {
                 let elevated = report
                     .stations

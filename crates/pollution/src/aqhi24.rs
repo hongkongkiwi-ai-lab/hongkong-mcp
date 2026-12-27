@@ -46,8 +46,9 @@ pub struct Aqhi24Report {
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload carries no station-hour item.
-pub fn fetch() -> Result<Aqhi24Report> {
-    let body = http::get_cached(AQHI_24H_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch() -> Result<Aqhi24Report> {
+    let body = http::get_cached(AQHI_24H_URL, CACHE_TTL_SECS).await?;
     parse(&body)
 }
 
@@ -93,7 +94,8 @@ fn parse(body: &str) -> Result<Aqhi24Report> {
 ///
 /// Returns [`Error::Usage`] for `hours` outside 1..=23, [`Error::NoMatch`] when
 /// nothing matches `query`, and the usual HTTP/parse errors.
-pub fn history_report(query: Option<&str>, hours: u32) -> Result<HistoryReport> {
+#[maybe_async::maybe_async]
+pub async fn history_report(query: Option<&str>, hours: u32) -> Result<HistoryReport> {
     if hours == 0 || hours > crate::epd_app::MAX_HOURS {
         return Err(Error::usage(format!(
             "--hours must be between 1 and {}",
@@ -104,7 +106,7 @@ pub fn history_report(query: Option<&str>, hours: u32) -> Result<HistoryReport> 
         Some(query) => Some(resolve_station(query)?),
         None => None,
     };
-    let report = fetch()?;
+    let report = fetch().await?;
     let mut stations: Vec<StationHistory> = Vec::new();
     for name in names.as_deref().unwrap_or(&[]) {
         push_station(&mut stations, &report, name, hours);

@@ -74,13 +74,14 @@ pub struct RedTideReport {
 /// Returns [`Error::Http`] for transport failures, [`Error::Parse`] when the
 /// payload is not the expected CSV, and [`Error::Usage`] when `days` is 0 or
 /// greater than [`MAX_DAYS`].
-pub fn fetch(days: u32) -> Result<RedTideReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch(days: u32) -> Result<RedTideReport> {
     if days == 0 || days > MAX_DAYS {
         return Err(Error::usage(format!(
             "--days must be between 1 and {MAX_DAYS}"
         )));
     }
-    let body = http::get_cached(RED_TIDE_URL, CACHE_TTL_SECS)?;
+    let body = http::get_cached(RED_TIDE_URL, CACHE_TTL_SECS).await?;
     let mut report = parse(&body, days)?;
     report.fetched_at = now_hkt_iso8601();
     Ok(report)

@@ -4,8 +4,6 @@
 //! against a local stub in tests. Nothing here reads or writes the cache: the
 //! point is to see what the sources are serving right now.
 
-use std::time::Instant;
-
 use serde::Serialize;
 use serde_json::Value;
 
@@ -220,8 +218,12 @@ pub fn default_probes() -> Vec<Probe> {
 
 /// Probe every source once, without the cache.
 #[must_use]
-pub fn run(probes: &[Probe]) -> Report {
-    let checks: Vec<Check> = probes.iter().map(probe).collect();
+#[maybe_async::maybe_async]
+pub async fn run(probes: &[Probe]) -> Report {
+    let mut checks = Vec::with_capacity(probes.len());
+    for item in probes {
+        checks.push(probe(item).await);
+    }
     let stale = checks
         .iter()
         .filter(|check| check.status == "stale")
@@ -248,10 +250,11 @@ pub fn run(probes: &[Probe]) -> Report {
     }
 }
 
-fn probe(probe: &Probe) -> Check {
-    let started = Instant::now();
-    let outcome = http::get_text(&probe.url);
-    let ms = started.elapsed().as_millis() as u64;
+#[maybe_async::maybe_async]
+async fn probe(probe: &Probe) -> Check {
+    let started = crate::now_unix_millis();
+    let outcome = http::get_text(&probe.url).await;
+    let ms = crate::now_unix_millis().saturating_sub(started).max(0) as u64;
     match outcome {
         Ok(body) => {
             let age = parse::latest_timestamp(&body)

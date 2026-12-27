@@ -4,6 +4,7 @@
 //! answer `-32601`, unparsable lines answer `-32700`, and the loop never exits
 //! on a bad request — it keeps serving until stdin closes.
 
+#[cfg(feature = "native")]
 use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ const INVALID_PARAMS: i64 = -32602;
 /// # Errors
 ///
 /// Returns [`Error::Io`] when stdin or stdout fails.
+#[cfg(feature = "native")]
 pub fn serve() -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
@@ -51,9 +53,10 @@ pub fn serve() -> Result<()> {
 
 /// Turn one JSON-RPC payload string into an optional response.
 #[must_use]
-pub fn handle_line(line: &str) -> Option<Value> {
+#[maybe_async::maybe_async]
+pub async fn handle_line(line: &str) -> Option<Value> {
     match serde_json::from_str::<Value>(line) {
-        Ok(request) => handle_value(&request),
+        Ok(request) => handle_value(&request).await,
         Err(error) => Some(error_response(
             None,
             PARSE_ERROR,
@@ -64,7 +67,8 @@ pub fn handle_line(line: &str) -> Option<Value> {
 
 /// Dispatch a parsed JSON-RPC 2.0 request (or batch of requests).
 #[must_use]
-pub fn handle_value(request: &Value) -> Option<Value> {
+#[maybe_async::maybe_async]
+pub async fn handle_value(request: &Value) -> Option<Value> {
     if let Some(items) = request.as_array() {
         if items.is_empty() {
             return Some(error_response(
@@ -73,17 +77,23 @@ pub fn handle_value(request: &Value) -> Option<Value> {
                 "invalid request: empty batch",
             ));
         }
-        let responses: Vec<Value> = items.iter().filter_map(dispatch).collect();
+        let mut responses = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(response) = dispatch(item).await {
+                responses.push(response);
+            }
+        }
         return if responses.is_empty() {
             None
         } else {
             Some(Value::Array(responses))
         };
     }
-    dispatch(request)
+    dispatch(request).await
 }
 
-fn dispatch(request: &Value) -> Option<Value> {
+#[maybe_async::maybe_async]
+async fn dispatch(request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     if !request.is_object() {
         return Some(error_response(
@@ -106,7 +116,7 @@ fn dispatch(request: &Value) -> Option<Value> {
         "initialize" => Some(success(id, initialize_result(request.get("params")))),
         "ping" => Some(success(id, json!({}))),
         "tools/list" => Some(success(id, tools_list())),
-        "tools/call" => Some(call_tool(id, request.get("params"))),
+        "tools/call" => Some(call_tool(id, request.get("params")).await),
         other => Some(error_response(
             id,
             METHOD_NOT_FOUND,
@@ -563,7 +573,8 @@ fn tools_list() -> Value {
     value
 }
 
-fn call_tool(id: Option<Value>, params: Option<&Value>) -> Value {
+#[maybe_async::maybe_async]
+async fn call_tool(id: Option<Value>, params: Option<&Value>) -> Value {
     let Some(params) = params.filter(|value| value.is_object()) else {
         return error_response(id, INVALID_PARAMS, "invalid params: expected an object");
     };
@@ -576,26 +587,26 @@ fn call_tool(id: Option<Value>, params: Option<&Value>) -> Value {
         .unwrap_or_else(|| json!({}));
     apply_call_cache(&arguments);
     let outcome = match name {
-        "air_quality_aqhi" => tool_aqhi(&arguments),
-        "pollutant_concentrations" => tool_pollutants(&arguments),
-        "pollution_summary" => tool_summary(&arguments),
-        "hong_kong_weather" => tool_weather(),
-        "beach_water_quality" => tool_beach(&arguments),
-        "aqhi_forecast" => tool_forecast(),
-        "station_history" => tool_history(&arguments),
-        "street_level_aqhi" => tool_street(&arguments),
-        "air_quality_briefing" => tool_brief(&arguments),
-        "health_advice" => tool_advice(&arguments),
-        "water_quality" => tool_water(&arguments),
-        "red_tide" => tool_red_tide(&arguments),
-        "radiation_level" => tool_radiation(&arguments),
-        "uv_index" => tool_uv(),
-        "air_quality_stats" => tool_stats(&arguments),
-        "station_comparison" => tool_compare(),
-        "environment_digest" => serde_json::to_value(digest::build()).map_err(Error::from),
-        "recycling" => tool_recycling(&arguments),
-        "environment_alerts" => tool_alerts(&arguments),
-        "source_health" => tool_source_health(),
+        "air_quality_aqhi" => tool_aqhi(&arguments).await,
+        "pollutant_concentrations" => tool_pollutants(&arguments).await,
+        "pollution_summary" => tool_summary(&arguments).await,
+        "hong_kong_weather" => tool_weather().await,
+        "beach_water_quality" => tool_beach(&arguments).await,
+        "aqhi_forecast" => tool_forecast().await,
+        "station_history" => tool_history(&arguments).await,
+        "street_level_aqhi" => tool_street(&arguments).await,
+        "air_quality_briefing" => tool_brief(&arguments).await,
+        "health_advice" => tool_advice(&arguments).await,
+        "water_quality" => tool_water(&arguments).await,
+        "red_tide" => tool_red_tide(&arguments).await,
+        "radiation_level" => tool_radiation(&arguments).await,
+        "uv_index" => tool_uv().await,
+        "air_quality_stats" => tool_stats(&arguments).await,
+        "station_comparison" => tool_compare().await,
+        "environment_digest" => serde_json::to_value(digest::build().await).map_err(Error::from),
+        "recycling" => tool_recycling(&arguments).await,
+        "environment_alerts" => tool_alerts(&arguments).await,
+        "source_health" => tool_source_health().await,
         other => {
             return error_response(id, INVALID_PARAMS, &format!("unknown tool: {other}"));
         }
@@ -633,8 +644,9 @@ fn tool_payload(outcome: Result<Value>) -> Value {
     }
 }
 
-fn tool_aqhi(arguments: &Value) -> Result<Value> {
-    let mut report = aqhi::fetch()?;
+#[maybe_async::maybe_async]
+async fn tool_aqhi(arguments: &Value) -> Result<Value> {
+    let mut report = aqhi::fetch().await?;
     if let Some(query) = arguments.get("station").and_then(Value::as_str) {
         let names = resolve_station(query)?;
         aqhi::retain_stations(&mut report.stations, &names);
@@ -642,7 +654,8 @@ fn tool_aqhi(arguments: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_pollutants(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_pollutants(arguments: &Value) -> Result<Value> {
     let hours = match arguments.get("hours") {
         None | Some(Value::Null) => 1,
         Some(value) => value
@@ -653,7 +666,7 @@ fn tool_pollutants(arguments: &Value) -> Result<Value> {
     if hours == 0 || hours > pollutants::MAX_HOURS {
         return Err(Error::usage("hours must be between 1 and 24"));
     }
-    let mut report = pollutants::fetch(hours)?;
+    let mut report = pollutants::fetch(hours).await?;
     if let Some(query) = arguments.get("station").and_then(Value::as_str) {
         let names = resolve_station(query)?;
         pollutants::retain_stations(&mut report, &names);
@@ -661,16 +674,18 @@ fn tool_pollutants(arguments: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_summary(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_summary(arguments: &Value) -> Result<Value> {
     let include_weather = arguments
         .get("include_weather")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let report = aqhi::summary(include_weather)?;
+    let report = aqhi::summary(include_weather).await?;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_brief(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_brief(arguments: &Value) -> Result<Value> {
     let lat = arguments
         .get("lat")
         .and_then(Value::as_f64)
@@ -679,11 +694,12 @@ fn tool_brief(arguments: &Value) -> Result<Value> {
         .get("lng")
         .and_then(Value::as_f64)
         .ok_or_else(|| Error::usage("lng must be a number between 113.8 and 114.5"))?;
-    let report = brief::build(lat, lng)?;
+    let report = brief::build(lat, lng).await?;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_advice(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_advice(arguments: &Value) -> Result<Value> {
     let lang = match arguments.get("lang").and_then(Value::as_str) {
         Some(value) => Lang::parse(value)?,
         None => Lang::En,
@@ -692,21 +708,24 @@ fn tool_advice(arguments: &Value) -> Result<Value> {
         Some(value) => Some(advice::parse_risk(value)?),
         None => None,
     };
-    let report = advice::fetch(lang, risk)?;
+    let report = advice::fetch(lang, risk).await?;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_source_health() -> Result<Value> {
-    let report = doctor::run(&doctor::default_probes());
+#[maybe_async::maybe_async]
+async fn tool_source_health() -> Result<Value> {
+    let report = doctor::run(&doctor::default_probes()).await;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_weather() -> Result<Value> {
-    let report = weather::fetch()?;
+#[maybe_async::maybe_async]
+async fn tool_weather() -> Result<Value> {
+    let report = weather::fetch().await?;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_beach(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_beach(arguments: &Value) -> Result<Value> {
     let history = match arguments.get("history") {
         None | Some(Value::Null) => 0,
         Some(value) => value
@@ -714,7 +733,7 @@ fn tool_beach(arguments: &Value) -> Result<Value> {
             .and_then(|raw| u32::try_from(raw).ok())
             .ok_or_else(|| Error::usage("history must be an integer between 0 and 10"))?,
     };
-    let mut report = crate::beach::fetch_with_history(history)?;
+    let mut report = crate::beach::fetch_with_history(history).await?;
     if let Some(query) = arguments.get("name").and_then(Value::as_str) {
         crate::beach::retain_query(&mut report, query);
     }
@@ -739,7 +758,8 @@ fn tool_beach(arguments: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_water(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_water(arguments: &Value) -> Result<Value> {
     let kind = match arguments.get("kind").and_then(Value::as_str) {
         None => water::Kind::River,
         Some(value) => water::Kind::parse(value)?,
@@ -751,7 +771,7 @@ fn tool_water(arguments: &Value) -> Result<Value> {
             .and_then(|raw| u32::try_from(raw).ok())
             .ok_or_else(|| Error::usage("months must be an integer between 1 and 60"))?,
     };
-    let mut report = water::fetch(kind, months)?;
+    let mut report = water::fetch(kind, months).await?;
     if let Some(zone) = arguments.get("zone").and_then(Value::as_str) {
         water::retain_zone(&mut report, zone);
     }
@@ -761,7 +781,8 @@ fn tool_water(arguments: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_red_tide(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_red_tide(arguments: &Value) -> Result<Value> {
     let days = match arguments.get("days") {
         None | Some(Value::Null) => redtide::DEFAULT_DAYS,
         Some(value) => value
@@ -769,7 +790,7 @@ fn tool_red_tide(arguments: &Value) -> Result<Value> {
             .and_then(|raw| u32::try_from(raw).ok())
             .ok_or_else(|| Error::usage("days must be an integer between 1 and 3650"))?,
     };
-    let mut report = redtide::fetch(days)?;
+    let mut report = redtide::fetch(days).await?;
     if arguments
         .get("active")
         .and_then(Value::as_bool)
@@ -788,15 +809,17 @@ fn tool_red_tide(arguments: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_radiation(arguments: &Value) -> Result<Value> {
-    let mut report = radiation::fetch()?;
+#[maybe_async::maybe_async]
+async fn tool_radiation(arguments: &Value) -> Result<Value> {
+    let mut report = radiation::fetch().await?;
     if let Some(query) = arguments.get("station").and_then(Value::as_str) {
         radiation::retain_query(&mut report, query);
     }
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_recycling(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_recycling(arguments: &Value) -> Result<Value> {
     let lat = arguments
         .get("lat")
         .and_then(Value::as_f64)
@@ -813,12 +836,13 @@ fn tool_recycling(arguments: &Value) -> Result<Value> {
             .ok_or_else(|| Error::usage("limit must be an integer between 1 and 50"))?,
     };
     let waste = arguments.get("type").and_then(Value::as_str);
-    Ok(serde_json::to_value(recycling::near(
-        lat, lng, limit, waste,
-    )?)?)
+    Ok(serde_json::to_value(
+        recycling::near(lat, lng, limit, waste).await?,
+    )?)
 }
 
-fn tool_alerts(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_alerts(arguments: &Value) -> Result<Value> {
     let mut thresholds = watch::Thresholds::default();
     if let Some(value) = arguments.get("aqhi") {
         thresholds.aqhi = value
@@ -833,14 +857,16 @@ fn tool_alerts(arguments: &Value) -> Result<Value> {
         .get("radiation")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok(serde_json::to_value(watch::check(&thresholds)?)?)
+    Ok(serde_json::to_value(watch::check(&thresholds).await?)?)
 }
 
-fn tool_uv() -> Result<Value> {
-    Ok(serde_json::to_value(uv::fetch()?)?)
+#[maybe_async::maybe_async]
+async fn tool_uv() -> Result<Value> {
+    Ok(serde_json::to_value(uv::fetch().await?)?)
 }
 
-fn tool_stats(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_stats(arguments: &Value) -> Result<Value> {
     let days = match arguments.get("days") {
         None | Some(Value::Null) => 30,
         Some(value) => value
@@ -855,21 +881,24 @@ fn tool_stats(arguments: &Value) -> Result<Value> {
             .ok_or_else(|| Error::usage("threshold must be an integer between 1 and 11"))?,
     };
     let station = arguments.get("station").and_then(Value::as_str);
-    Ok(serde_json::to_value(stats::build(
-        days, station, threshold,
-    )?)?)
+    Ok(serde_json::to_value(
+        stats::build(days, station, threshold).await?,
+    )?)
 }
 
-fn tool_compare() -> Result<Value> {
-    Ok(serde_json::to_value(stats::compare()?)?)
+#[maybe_async::maybe_async]
+async fn tool_compare() -> Result<Value> {
+    Ok(serde_json::to_value(stats::compare().await?)?)
 }
 
-fn tool_forecast() -> Result<Value> {
-    let report = epd_app::fetch_forecast()?;
+#[maybe_async::maybe_async]
+async fn tool_forecast() -> Result<Value> {
+    let report = epd_app::fetch_forecast().await?;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_history(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_history(arguments: &Value) -> Result<Value> {
     let hours = match arguments.get("hours") {
         None | Some(Value::Null) => 1,
         Some(value) => value
@@ -881,11 +910,12 @@ fn tool_history(arguments: &Value) -> Result<Value> {
         return Err(Error::usage("hours must be between 1 and 23"));
     }
     let station = arguments.get("station").and_then(Value::as_str);
-    let report = epd_app::fetch_history(station, hours)?;
+    let report = epd_app::fetch_history(station, hours).await?;
     Ok(serde_json::to_value(&report)?)
 }
 
-fn tool_street(arguments: &Value) -> Result<Value> {
+#[maybe_async::maybe_async]
+async fn tool_street(arguments: &Value) -> Result<Value> {
     let lat = arguments
         .get("lat")
         .and_then(Value::as_f64)
@@ -904,7 +934,7 @@ fn tool_street(arguments: &Value) -> Result<Value> {
     if hours == 0 || hours > praise::MAX_HOURS {
         return Err(Error::usage("hours must be between 1 and 48"));
     }
-    let report = praise::fetch(lat, lng, hours)?;
+    let report = praise::fetch(lat, lng, hours).await?;
     Ok(serde_json::to_value(&report)?)
 }
 

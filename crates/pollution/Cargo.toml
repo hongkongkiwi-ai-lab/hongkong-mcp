@@ -19,11 +19,21 @@ path = "src/lib.rs"
 [[bin]]
 name = "hkpollution"
 path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = ["dep:ureq", "maybe-async/is_sync"]
 
 [dependencies]
+async-trait = "0.1"
+maybe-async = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", default-features = false, features = ["tls", "gzip", "charset", "socks-proxy"] }
+ureq = { version = "2", default-features = false, features = ["tls", "gzip", "charset", "socks-proxy"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
 
 [profile.release]
 lto = "thin"

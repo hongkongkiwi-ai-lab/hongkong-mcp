@@ -197,12 +197,13 @@ pub fn worst_aqhi(report: &BriefReport) -> Option<i64> {
 /// Returns [`Error::Usage`] when the coordinate is outside Hong Kong, and a
 /// plain error only when both the street and the station parts failed — every
 /// other partial failure is reported inside the payload.
-pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
+#[maybe_async::maybe_async]
+pub async fn build(lat: f64, lng: f64) -> Result<BriefReport> {
     praise::validate_location(lat, lng)?;
 
     let mut partial = false;
 
-    let place = match praise::reverse_geocode(lat, lng) {
+    let place = match praise::reverse_geocode(lat, lng).await {
         Ok(name) => Some(name),
         Err(_) => {
             partial = true;
@@ -210,7 +211,7 @@ pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
         }
     };
 
-    let street = match praise::fetch(lat, lng, 1) {
+    let street = match praise::fetch(lat, lng, 1).await {
         Ok(report) => report.current.map(|reading| BriefStreet {
             time: reading.time,
             aqhi: reading.aqhi,
@@ -228,7 +229,7 @@ pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
     };
 
     let (station_name, distance_km) = nearest_station(lat, lng);
-    let station = match aqhi::fetch() {
+    let station = match aqhi::fetch().await {
         Ok(report) => report
             .stations
             .iter()
@@ -253,7 +254,7 @@ pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
         partial = true;
     }
 
-    let weather = match weather::fetch() {
+    let weather = match weather::fetch().await {
         Ok(report) => Some(BriefWeather {
             temperature: observatory_value(&report.temperature),
             humidity: observatory_value(&report.humidity).map(|value| value.round() as i64),
@@ -270,7 +271,7 @@ pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
         None
     };
 
-    let ultraviolet = match uv::fetch() {
+    let ultraviolet = match uv::fetch().await {
         Ok(report) => Some(BriefUv {
             index: report.index,
             band: report.band,
@@ -285,7 +286,7 @@ pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
         .is_none()
         .then(|| "HKO UV index unavailable".to_string());
 
-    let nearest_beach = match beach::fetch() {
+    let nearest_beach = match beach::fetch().await {
         Ok(mut report) => {
             beach::sort_by_distance(&mut report, lat, lng);
             report.beaches.into_iter().next().and_then(|entry| {
@@ -312,7 +313,7 @@ pub fn build(lat: f64, lng: f64) -> Result<BriefReport> {
         partial = true;
     }
 
-    let tide = match redtide::fetch(90) {
+    let tide = match redtide::fetch(90).await {
         Ok(report) => {
             let mut nearby: Vec<_> = report
                 .sightings

@@ -142,12 +142,13 @@ pub struct TideReport {
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when a
 /// payload cannot be read. A prediction failure for one station is reported as
 /// an empty `events` list rather than failing the whole report.
-pub fn fetch(station: Option<&str>, date: Option<&str>) -> Result<TideReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch(station: Option<&str>, date: Option<&str>) -> Result<TideReport> {
     let (year, month, day, iso) = match date {
         Some(raw) => parse_date(raw)?,
         None => today()?,
     };
-    let body = http::get_cached(OBSERVED_URL, OBSERVED_TTL_SECS)?;
+    let body = http::get_cached(OBSERVED_URL, OBSERVED_TTL_SECS).await?;
     let observed = parse_observed(&body)?;
     let selected: Vec<(&'static str, &'static str)> = match station {
         Some(value) => vec![resolve(value)?],
@@ -162,7 +163,9 @@ pub fn fetch(station: Option<&str>, date: Option<&str>) -> Result<TideReport> {
         // Predictions are one request per station, so they are only fetched
         // when the caller named a station.
         let events = if station.is_some() {
-            fetch_events(code, year, month, day).unwrap_or_default()
+            fetch_events(code, year, month, day)
+                .await
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -187,9 +190,10 @@ pub fn fetch(station: Option<&str>, date: Option<&str>) -> Result<TideReport> {
     })
 }
 
-fn fetch_events(code: &str, year: i64, month: u32, day: u32) -> Result<Vec<TideEvent>> {
+#[maybe_async::maybe_async]
+async fn fetch_events(code: &str, year: i64, month: u32, day: u32) -> Result<Vec<TideEvent>> {
     let url = format!("{PREDICTION_URL}&station={code}&year={year}&month={month}&day={day}");
-    let body = http::get_cached(&url, PREDICTION_TTL_SECS)?;
+    let body = http::get_cached(&url, PREDICTION_TTL_SECS).await?;
     parse_events(&body)
 }
 

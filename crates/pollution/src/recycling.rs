@@ -77,7 +77,13 @@ pub struct RecyclingReport {
 ///
 /// Returns [`Error::Usage`] for a limit outside 1..=[`MAX_LIMIT`], the usual
 /// HTTP/parse errors, and [`Error::NoMatch`] when nothing is in range.
-pub fn near(lat: f64, lng: f64, limit: usize, waste_type: Option<&str>) -> Result<RecyclingReport> {
+#[maybe_async::maybe_async]
+pub async fn near(
+    lat: f64,
+    lng: f64,
+    limit: usize,
+    waste_type: Option<&str>,
+) -> Result<RecyclingReport> {
     if limit == 0 || limit > MAX_LIMIT {
         return Err(Error::usage(format!(
             "--limit must be between 1 and {MAX_LIMIT}"
@@ -88,7 +94,7 @@ pub fn near(lat: f64, lng: f64, limit: usize, waste_type: Option<&str>) -> Resul
             "coordinates must be inside Hong Kong, got {lat},{lng}"
         )));
     }
-    let body = http::get_cached(RECYCLING_URL, CACHE_TTL_SECS)?;
+    let body = http::get_cached(RECYCLING_URL, CACHE_TTL_SECS).await?;
     let mut points = parse(&body)?
         .into_iter()
         .filter(|point| {

@@ -6,7 +6,6 @@
 //! I/O failure is swallowed — a broken cache must never break a command.
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,15 +21,23 @@ struct Envelope {
 /// `$XDG_CACHE_HOME/hkpollution`, then `~/.cache/hkpollution`.
 #[must_use]
 pub fn dir() -> Option<PathBuf> {
-    if let Some(dir) = non_empty_var("HKPOLLUTION_CACHE_DIR") {
-        return Some(PathBuf::from(dir));
+    #[cfg(not(feature = "native"))]
+    {
+        return None;
     }
-    if let Some(dir) = non_empty_var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(dir).join("hkpollution"));
+    #[cfg(feature = "native")]
+    {
+        if let Some(dir) = non_empty_var("HKPOLLUTION_CACHE_DIR") {
+            return Some(PathBuf::from(dir));
+        }
+        if let Some(dir) = non_empty_var("XDG_CACHE_HOME") {
+            return Some(PathBuf::from(dir).join("hkpollution"));
+        }
+        non_empty_var("HOME").map(|home| PathBuf::from(home).join(".cache").join("hkpollution"))
     }
-    non_empty_var("HOME").map(|home| PathBuf::from(home).join(".cache").join("hkpollution"))
 }
 
+#[cfg(feature = "native")]
 fn non_empty_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
@@ -166,10 +173,7 @@ pub fn stats() -> (usize, u64) {
 }
 
 fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
+    crate::now_unix_seconds()
 }
 
 #[cfg(test)]

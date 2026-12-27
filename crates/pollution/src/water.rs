@@ -124,11 +124,12 @@ pub struct WaterReport {
 ///
 /// Returns [`Error::Http`] for transport failures, [`Error::Parse`] when the
 /// payload is not the expected CSV, and [`Error::Usage`] when `months` is 0.
-pub fn fetch(kind: Kind, months: u32) -> Result<WaterReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch(kind: Kind, months: u32) -> Result<WaterReport> {
     if months == 0 {
         return Err(Error::usage("--months must be at least 1"));
     }
-    let body = http::get_cached(kind.url(), CACHE_TTL_SECS)?;
+    let body = http::get_cached(kind.url(), CACHE_TTL_SECS).await?;
     let mut report = parse(kind, &body, months)?;
     report.fetched_at = now_hkt_iso8601();
     Ok(report)

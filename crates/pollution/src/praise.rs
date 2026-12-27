@@ -63,11 +63,12 @@ const FORECAST_HOURS: i64 = 48;
 ///
 /// Returns [`Error::Usage`] when the coordinate is outside Hong Kong or
 /// `hours` is out of range, and the usual HTTP/parse errors otherwise.
-pub fn fetch(lat: f64, lng: f64, hours: u32) -> Result<StreetReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch(lat: f64, lng: f64, hours: u32) -> Result<StreetReport> {
     validate_location(lat, lng)?;
     check_hours(hours)?;
     let url = pollutant_index_url(lat, lng);
-    let body = http::get_cached(&url, CACHE_TTL_SECS)?;
+    let body = http::get_cached(&url, CACHE_TTL_SECS).await?;
     let series = parse::parse_praise_json(&body)?;
     build(series, lat, lng, hours)
 }
@@ -98,7 +99,8 @@ pub struct MapReport {
 ///
 /// Returns [`Error::Usage`] when the bounds are malformed or outside Hong Kong,
 /// and the usual HTTP/parse errors otherwise.
-pub fn spatial_tile(
+#[maybe_async::maybe_async]
+pub async fn spatial_tile(
     lat0: f64,
     lng0: f64,
     lat1: f64,
@@ -122,7 +124,7 @@ pub fn spatial_tile(
         http::encode_query_value(&timestamp),
         http::encode_query_value(pollutant),
     );
-    let body = http::get_cached(&url, CACHE_TTL_SECS)?;
+    let body = http::get_cached(&url, CACHE_TTL_SECS).await?;
     let tile = parse::parse_spatial_tile_json(&body)?;
     Ok(MapReport {
         pollutant: pollutant.to_string(),
@@ -140,10 +142,11 @@ pub fn spatial_tile(
 ///
 /// Returns [`Error::Usage`] when the coordinate is outside Hong Kong, and the
 /// usual HTTP/parse errors otherwise.
-pub fn reverse_geocode(lat: f64, lng: f64) -> Result<String> {
+#[maybe_async::maybe_async]
+pub async fn reverse_geocode(lat: f64, lng: f64) -> Result<String> {
     validate_location(lat, lng)?;
     let url = format!("{REVERSE_GEOCODING_URL}?mode=all&lang=en&lat={lat}&lng={lng}");
-    let body = http::get_cached(&url, GEOCODING_CACHE_TTL_SECS)?;
+    let body = http::get_cached(&url, GEOCODING_CACHE_TTL_SECS).await?;
     parse::parse_reverse_geocoding_json(&body)
 }
 

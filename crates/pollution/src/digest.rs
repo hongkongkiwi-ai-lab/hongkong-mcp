@@ -35,16 +35,18 @@ pub struct DigestReport {
 
 /// Build the digest, degrading each source independently.
 #[must_use]
-pub fn build() -> DigestReport {
-    let lines = vec![
-        air(),
-        beach(),
-        red_tide(),
-        radiation_level(),
-        river(),
-        ultraviolet(),
-        warnings(),
-    ];
+#[maybe_async::maybe_async]
+pub async fn build() -> DigestReport {
+    let lines = [
+        air().await,
+        beach().await,
+        red_tide().await,
+        radiation_level().await,
+        river().await,
+        ultraviolet().await,
+        warnings().await,
+    ]
+    .to_vec();
     let ok = lines.iter().filter(|line| line.status == "ok").count();
     DigestReport {
         lines,
@@ -71,8 +73,9 @@ fn unavailable(source: &str, error: impl ToString) -> DigestLine {
     }
 }
 
-fn air() -> DigestLine {
-    match aqhi::fetch() {
+#[maybe_async::maybe_async]
+async fn air() -> DigestLine {
+    match aqhi::fetch().await {
         Ok(report) => {
             let rolled = rollup(&report.stations);
             match rolled.worst {
@@ -93,8 +96,9 @@ fn air() -> DigestLine {
     }
 }
 
-fn beach() -> DigestLine {
-    match beach::fetch() {
+#[maybe_async::maybe_async]
+async fn beach() -> DigestLine {
+    match beach::fetch().await {
         Ok(report) => {
             let ungraded = report.count.saturating_sub(report.graded);
             let ecoli = report
@@ -119,8 +123,9 @@ fn beach() -> DigestLine {
     }
 }
 
-fn red_tide() -> DigestLine {
-    match redtide::fetch(redtide::DEFAULT_DAYS) {
+#[maybe_async::maybe_async]
+async fn red_tide() -> DigestLine {
+    match redtide::fetch(redtide::DEFAULT_DAYS).await {
         Ok(report) if report.active > 0 => line(
             "red tide",
             format!(
@@ -149,8 +154,9 @@ fn red_tide() -> DigestLine {
     }
 }
 
-fn radiation_level() -> DigestLine {
-    match radiation::fetch() {
+#[maybe_async::maybe_async]
+async fn radiation_level() -> DigestLine {
+    match radiation::fetch().await {
         Ok(report) => {
             let max = report
                 .max
@@ -174,8 +180,9 @@ fn radiation_level() -> DigestLine {
     }
 }
 
-fn river() -> DigestLine {
-    match water::fetch(water::Kind::River, 1) {
+#[maybe_async::maybe_async]
+async fn river() -> DigestLine {
+    match water::fetch(water::Kind::River, 1).await {
         Ok(report) => line(
             "river",
             format!(
@@ -188,8 +195,9 @@ fn river() -> DigestLine {
     }
 }
 
-fn ultraviolet() -> DigestLine {
-    match uv::fetch() {
+#[maybe_async::maybe_async]
+async fn ultraviolet() -> DigestLine {
+    match uv::fetch().await {
         Ok(report) => line(
             "uv",
             format!(
@@ -201,8 +209,9 @@ fn ultraviolet() -> DigestLine {
     }
 }
 
-fn warnings() -> DigestLine {
-    match weather::fetch() {
+#[maybe_async::maybe_async]
+async fn warnings() -> DigestLine {
+    match weather::fetch().await {
         Ok(report) if report.warnings.is_empty() => {
             line("weather", "no active warnings".to_string())
         }

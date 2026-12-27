@@ -24,8 +24,9 @@ const CACHE_TTL_SECS: u64 = 300;
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload carries no readings.
-pub fn fetch() -> Result<WeatherReport> {
-    let body = http::get_cached(WEATHER_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch() -> Result<WeatherReport> {
+    let body = http::get_cached(WEATHER_URL, CACHE_TTL_SECS).await?;
     parse::parse_weather_json(&body)
 }
 
@@ -72,8 +73,9 @@ pub struct ForecastReport {
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload carries no forecast day.
-pub fn fetch_forecast() -> Result<ForecastReport> {
-    let body = http::get_cached(FORECAST_URL, FORECAST_CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch_forecast() -> Result<ForecastReport> {
+    let body = http::get_cached(FORECAST_URL, FORECAST_CACHE_TTL_SECS).await?;
     let parsed = parse::parse_hko_forecast_json(&body)?;
     Ok(ForecastReport {
         situation: parsed.situation,

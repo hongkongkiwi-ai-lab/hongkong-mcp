@@ -102,7 +102,8 @@ pub struct CompareReport {
 /// Returns [`Error::Usage`] for `days` outside 1..=[`MAX_DAYS`] or a threshold
 /// outside 1..=11, and the usual HTTP/parse errors when the documented feed
 /// cannot be read and nothing is stored locally.
-pub fn build(days: u32, query: Option<&str>, threshold: i64) -> Result<StatsReport> {
+#[maybe_async::maybe_async]
+pub async fn build(days: u32, query: Option<&str>, threshold: i64) -> Result<StatsReport> {
     if days == 0 || days > MAX_DAYS {
         return Err(Error::usage(format!(
             "--days must be between 1 and {MAX_DAYS}"
@@ -118,7 +119,7 @@ pub fn build(days: u32, query: Option<&str>, threshold: i64) -> Result<StatsRepo
     for row in store::read_days(days) {
         observations.insert((row.station, row.hour), row.aqhi);
     }
-    let feed = aqhi24::fetch().map(|report| {
+    let feed = aqhi24::fetch().await.map(|report| {
         for reading in &report.readings {
             let Some(hour) = hour_from_iso(&reading.time) else {
                 continue;
@@ -204,8 +205,9 @@ pub fn build(days: u32, query: Option<&str>, threshold: i64) -> Result<StatsRepo
 /// # Errors
 ///
 /// Returns the usual HTTP/parse errors from [`crate::aqhi::fetch`].
-pub fn compare() -> Result<CompareReport> {
-    let report = aqhi::fetch()?;
+#[maybe_async::maybe_async]
+pub async fn compare() -> Result<CompareReport> {
+    let report = aqhi::fetch().await?;
     let rows: Vec<&AqhiReading> = report
         .stations
         .iter()

@@ -59,8 +59,9 @@ pub struct RadiationReport {
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload carries no parsable reading.
-pub fn fetch() -> Result<RadiationReport> {
-    let body = http::get_cached(RADIATION_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch() -> Result<RadiationReport> {
+    let body = http::get_cached(RADIATION_URL, CACHE_TTL_SECS).await?;
     let mut report = parse(&body)?;
     report.fetched_at = now_hkt_iso8601();
     Ok(report)

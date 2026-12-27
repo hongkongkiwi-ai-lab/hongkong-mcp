@@ -71,7 +71,8 @@ pub struct SeaTempReport {
 ///
 /// Returns [`Error::Usage`] for a window outside 1..=[`MAX_DAYS`], the usual
 /// HTTP/parse errors, and [`Error::Parse`] when no year yields a reading.
-pub fn fetch(days: u32) -> Result<SeaTempReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch(days: u32) -> Result<SeaTempReport> {
     if days == 0 || days > MAX_DAYS {
         return Err(Error::usage(format!(
             "--days must be between 1 and {MAX_DAYS}"
@@ -84,7 +85,10 @@ pub fn fetch(days: u32) -> Result<SeaTempReport> {
     let mut last_error = None;
     for candidate in [year, year.saturating_sub(1)] {
         let source = url(candidate);
-        match http::get_cached(&source, CACHE_TTL_SECS).and_then(|body| parse(&body)) {
+        match http::get_cached(&source, CACHE_TTL_SECS)
+            .await
+            .and_then(|body| parse(&body))
+        {
             Ok(samples) if !samples.is_empty() => {
                 return Ok(report(samples, days, source));
             }

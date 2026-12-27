@@ -237,9 +237,10 @@ pub fn parse_risk(value: &str) -> Result<usize> {
 ///
 /// Returns [`Error::Http`] only when Chinese was the sole requested language and
 /// the request failed.
-pub fn fetch(lang: Lang, risk: Option<usize>) -> Result<AdviceReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch(lang: Lang, risk: Option<usize>) -> Result<AdviceReport> {
     let chinese = if lang.wants_chinese() {
-        match fetch_chinese() {
+        match fetch_chinese().await {
             Ok(rows) => rows,
             Err(error) => {
                 if !lang.wants_english() {
@@ -295,8 +296,9 @@ pub fn fetch(lang: Lang, risk: Option<usize>) -> Result<AdviceReport> {
     })
 }
 
-fn fetch_chinese() -> Result<Vec<(usize, AdviceRow)>> {
-    let body = http::get_cached(HEALTH_ADVICES_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+async fn fetch_chinese() -> Result<Vec<(usize, AdviceRow)>> {
+    let body = http::get_cached(HEALTH_ADVICES_URL, CACHE_TTL_SECS).await?;
     parse::parse_health_advices_json(&body)
 }
 

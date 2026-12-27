@@ -1,2 +1,4 @@
 /target
+/worker/build
+/worker/target
 .freebuff/

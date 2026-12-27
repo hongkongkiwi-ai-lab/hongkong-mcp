@@ -45,8 +45,9 @@ const DETAIL_CACHE_TTL_SECS: u64 = 1_800;
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload carries no dated section.
-pub fn fetch_abouts() -> Result<Vec<crate::parse::AboutSection>> {
-    let body = http::get_cached(ABOUTS_URL, 86_400)?;
+#[maybe_async::maybe_async]
+pub async fn fetch_abouts() -> Result<Vec<crate::parse::AboutSection>> {
+    let body = http::get_cached(ABOUTS_URL, 86_400).await?;
     parse::parse_abouts_json(&body)
 }
 
@@ -56,8 +57,9 @@ pub fn fetch_abouts() -> Result<Vec<crate::parse::AboutSection>> {
 ///
 /// Returns [`Error::Http`] for transport failures and [`Error::Parse`] when the
 /// payload cannot be read.
-pub fn fetch_forecast() -> Result<ForecastReport> {
-    let body = http::get_cached(FORECAST_URL, FORECAST_CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch_forecast() -> Result<ForecastReport> {
+    let body = http::get_cached(FORECAST_URL, FORECAST_CACHE_TTL_SECS).await?;
     let periods = parse::parse_forecast_json(&body)?;
     Ok(ForecastReport {
         periods,
@@ -76,7 +78,8 @@ pub fn fetch_forecast() -> Result<ForecastReport> {
 ///
 /// Returns [`Error::Usage`] when `hours` is out of range, [`Error::NoMatch`]
 /// when the station filter matches no monitor, and the usual HTTP/parse errors.
-pub fn fetch_history(query: Option<&str>, hours: u32) -> Result<HistoryReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch_history(query: Option<&str>, hours: u32) -> Result<HistoryReport> {
     check_hours(hours)?;
     let ids = match query {
         Some(query) => {
@@ -90,7 +93,7 @@ pub fn fetch_history(query: Option<&str>, hours: u32) -> Result<HistoryReport> {
         }
         None => None,
     };
-    let body = http::get_cached(MONITORS_URL, MONITORS_CACHE_TTL_SECS)?;
+    let body = http::get_cached(MONITORS_URL, MONITORS_CACHE_TTL_SECS).await?;
     let mut monitors = parse::parse_monitors_json(&body)?;
     if let Some(ids) = &ids {
         monitors.retain(|monitor| ids.contains(&monitor.id));
@@ -101,18 +104,19 @@ pub fn fetch_history(query: Option<&str>, hours: u32) -> Result<HistoryReport> {
         }
     }
     let details = if hours > 1 {
-        fetch_details(&monitors)?
+        fetch_details(&monitors).await?
     } else {
         Vec::new()
     };
     build_history(monitors, details, hours)
 }
 
-fn fetch_details(monitors: &[MonitorStation]) -> Result<Vec<MonitorDetail>> {
+#[maybe_async::maybe_async]
+async fn fetch_details(monitors: &[MonitorStation]) -> Result<Vec<MonitorDetail>> {
     let mut details = Vec::with_capacity(monitors.len());
     for monitor in monitors {
         let url = format!("{MONITORS_URL}/{}", monitor.id);
-        let body = http::get_cached(&url, DETAIL_CACHE_TTL_SECS)?;
+        let body = http::get_cached(&url, DETAIL_CACHE_TTL_SECS).await?;
         details.push(parse::parse_monitor_detail_json(&body)?);
     }
     Ok(details)

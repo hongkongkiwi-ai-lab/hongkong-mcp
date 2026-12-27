@@ -24,13 +24,17 @@ const CACHE_TTL_SECS: u64 = 300;
 /// # Errors
 ///
 /// Returns [`Error::Http`] or [`Error::Parse`] when both sources fail.
-pub fn fetch() -> Result<AqhiReport> {
+#[maybe_async::maybe_async]
+pub async fn fetch() -> Result<AqhiReport> {
     let primary = http::get_cached(AQHI_JSON_URL, CACHE_TTL_SECS)
+        .await
         .and_then(|body| parse::parse_aqhi_json(&body));
     let stations = match primary {
         Ok(readings) => readings,
         Err(json_error) => {
-            let body = http::get_cached(AQHI_RSS_URL, CACHE_TTL_SECS).map_err(|rss_error| {
+            let body = http::get_cached(AQHI_RSS_URL, CACHE_TTL_SECS)
+                .await
+                .map_err(|rss_error| {
                 Error::parse(format!(
                     "AQHI JSON source failed ({json_error}); RSS fallback also failed ({rss_error})"
                 ))
@@ -58,12 +62,13 @@ pub fn fetch() -> Result<AqhiReport> {
 /// # Errors
 ///
 /// Propagates network and parse failures from the EPD and HKO endpoints.
-pub fn summary(with_weather: bool) -> Result<SummaryReport> {
-    let aqhi_report = fetch()?;
-    let pollutant_report = pollutants::fetch(1)?;
+#[maybe_async::maybe_async]
+pub async fn summary(with_weather: bool) -> Result<SummaryReport> {
+    let aqhi_report = fetch().await?;
+    let pollutant_report = pollutants::fetch(1).await?;
     let rolled = rollup(&aqhi_report.stations);
     let weather_report = if with_weather {
-        Some(weather::fetch()?)
+        Some(weather::fetch().await?)
     } else {
         None
     };
@@ -103,9 +108,11 @@ pub fn retain_stations(readings: &mut Vec<AqhiReading>, names: &[String]) {
 /// # Errors
 ///
 /// Returns the usual HTTP/parse/usage errors from [`epd_app::fetch_history`].
-pub fn trend(station: &str, hours: u32) -> Result<crate::model::Trend> {
+#[maybe_async::maybe_async]
+pub async fn trend(station: &str, hours: u32) -> Result<crate::model::Trend> {
     let report =
-        crate::epd_app::fetch_history(Some(station), hours.clamp(2, crate::epd_app::MAX_HOURS))?;
+        crate::epd_app::fetch_history(Some(station), hours.clamp(2, crate::epd_app::MAX_HOURS))
+            .await?;
     let series: Vec<_> = report
         .stations
         .first()

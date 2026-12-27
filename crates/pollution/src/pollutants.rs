@@ -24,8 +24,9 @@ const CACHE_TTL_SECS: u64 = 300;
 ///
 /// Returns [`Error::Http`] for transport failures, [`Error::Parse`] for an
 /// unreadable document and [`Error::Usage`] when `hours` is out of range.
-pub fn fetch(hours: u32) -> Result<PollutantsReport> {
-    let body = http::get_cached(POLLUTANTS_URL, CACHE_TTL_SECS)?;
+#[maybe_async::maybe_async]
+pub async fn fetch(hours: u32) -> Result<PollutantsReport> {
+    let body = http::get_cached(POLLUTANTS_URL, CACHE_TTL_SECS).await?;
     let parsed = parse::parse_pollutants_xml(&body)?;
     build(parsed, hours)
 }
