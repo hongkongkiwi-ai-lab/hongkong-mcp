@@ -84,9 +84,15 @@ enum Command {
         /// TCP port to listen on
         #[arg(long, env = "HKFERRY_PORT", default_value_t = 8080)]
         port: u16,
-        /// Optional Bearer / X-API-Key required on /mcp
+        /// Optional Bearer / X-API-Key required on /mcp (required on non-loopback binds unless --allow-unauthenticated)
         #[arg(long, env = "MCP_API_KEY")]
         api_key: Option<String>,
+        /// Explicitly allow binding to a non-loopback address without an API key
+        #[arg(long, env = "MCP_ALLOW_UNAUTHENTICATED")]
+        allow_unauthenticated: bool,
+        /// Additional allowed Origin header values (comma-separated, e.g. <https://app.example.com>)
+        #[arg(long, env = "MCP_ALLOWED_ORIGINS", value_delimiter = ',')]
+        allowed_origins: Vec<String>,
     },
 }
 
@@ -104,12 +110,22 @@ async fn main() -> Result<()> {
         host,
         port,
         api_key,
+        allow_unauthenticated,
+        allowed_origins,
     } = cli.command
     {
         let api_key = api_key
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        return mcp_http::serve(client, &host, port, api_key).await;
+        return mcp_http::serve(
+            client,
+            &host,
+            port,
+            api_key,
+            allow_unauthenticated,
+            &allowed_origins,
+        )
+        .await;
     }
 
     match cli.command {

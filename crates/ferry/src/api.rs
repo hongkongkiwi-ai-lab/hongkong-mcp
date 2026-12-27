@@ -116,6 +116,7 @@ impl ReqwestBackend {
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-ferry-skill)"
             ))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20));
         let http = crate::proxy::apply_proxy(builder)
             .map_err(anyhow::Error::msg)?
@@ -178,7 +179,7 @@ impl<H: HttpBackend> Client<H> {
         if let Some((at, body)) = self
             .cache
             .lock()
-            .expect("ferry cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(url)
             .cloned()
             && at.elapsed() < ttl
@@ -191,7 +192,7 @@ impl<H: HttpBackend> Client<H> {
         }
         self.cache
             .lock()
-            .expect("ferry cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(url.to_string(), (Instant::now(), body.clone()));
         Ok(body)
     }
@@ -474,5 +475,26 @@ mod tests {
         assert_eq!(payload.data[0].vesselcode.as_deref(), Some(""));
         assert!(payload.data[1].depart_time.is_none());
         assert!(payload.data[1].eta.is_none());
+    }
+
+    #[tokio::test]
+    async fn recovers_from_poisoned_cache_mutex() {
+        let client = std::sync::Arc::new(Client::new().unwrap());
+        let poison = client.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = poison.cache.lock().unwrap();
+            guard.insert(
+                "http://127.0.0.1:1/unused".into(),
+                (Instant::now(), "cached-body".into()),
+            );
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(client.cache.is_poisoned());
+        let body = client
+            .text("http://127.0.0.1:1/unused", Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(body, "cached-body");
     }
 }
