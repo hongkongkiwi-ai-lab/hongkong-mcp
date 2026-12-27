@@ -1,9 +1,19 @@
-# hkjc
+![Hong Kong  /  Sport · Race meetings](.github/readme.svg)
 
-Hong Kong Jockey Club horse racing, football and Mark Six as a Rust CLI and MCP
-server.
+# Hong Kong Jockey Club
 
-Reads the official, keyless data that powers bet.hkjc.com: race meetings, race
+**Find the next Sha Tin meeting, browse race cards and look up results from the Hong Kong Jockey Club.**
+
+`hkjc` · Rust CLI and MCP server · [Install](#install) · [CLI](#cli) · [Data](#data) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkjc meetings --venue ST
+hkjc --lang zh meetings
+```
+
+The second command lists meetings with Traditional Chinese names.
+
+`hkjc` uses public data from bet.hkjc.com for race meetings, race
 cards, runners, live tote odds, football matches and odds, Mark Six draws and
 prize divisions. Historical race results, dividends, season fixtures,
 championship standings, barrier trials, sectional times and jockey, trainer and
@@ -14,7 +24,7 @@ horse profiles are read from racing.hkjc.com.
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-jockeyclub-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-jockeyclub-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -22,17 +32,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-jockeyclub-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-jockeyclub-skill/main/scripts/install.sh | HKJC_REPO=hongkongkiwi-ai-lab/hongkong-jockeyclub-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-jockeyclub-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-jockeyclub-skill
 cd hongkong-jockeyclub-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-jockeyclub-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-jockeyclub-skill --locked
 # or: cargo build --release --locked   # target/release/hkjc
 ```
 
