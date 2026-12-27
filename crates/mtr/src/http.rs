@@ -85,6 +85,7 @@ pub struct HttpClient {
 impl HttpClient {
     pub fn new(timeout: std::time::Duration, user_agent: String) -> anyhow::Result<Self> {
         let builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(timeout)
             .user_agent(&user_agent);
         let builder = crate::proxy::apply_proxy(builder).map_err(|e| anyhow::anyhow!("{e}"))?;

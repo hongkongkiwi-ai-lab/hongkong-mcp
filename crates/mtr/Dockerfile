@@ -18,8 +18,9 @@ COPY --from=builder /app/target/release/mtr-hk-mcp /usr/local/bin/mtr-hk-mcp
 COPY --from=builder /app/target/release/mtr-hk-mcp-http /usr/local/bin/mtr-hk-mcp-http
 
 ENV MTR_HTTP_ADDR=0.0.0.0:8080
-# Set MCP_API_KEY (or MTR_MCP_API_KEY) to require a bearer token / X-API-Key on /mcp.
-# Extra flags (--host, --port, --api-key, --proxy, --no-proxy) can be passed as container args.
+# Non-loopback binds require MCP_API_KEY / MTR_MCP_API_KEY unless --allow-unauthenticated
+# or MCP_ALLOW_UNAUTHENTICATED=1 is explicitly set.
+# Extra flags (--host, --port, --api-key, --allow-unauthenticated, --allowed-origins, --proxy, --no-proxy) can be passed as container args.
 EXPOSE 8080
 
 USER mtr

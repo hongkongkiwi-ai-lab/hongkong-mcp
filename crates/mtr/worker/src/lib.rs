@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
-use worker::{Context, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result};
+use worker::{Context, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result, Url};
 
 const SERVER_NAME: &str = "mtr-hk";
 const SERVER_VERSION: &str = "1.0.0";
@@ -479,28 +479,93 @@ async fn call_tool(name: &str, arguments: Value) -> Result<Value, String> {
     result
 }
 
-fn cors(mut response: Response) -> Result<Response> {
+fn normalize_origin(origin: &str) -> Option<String> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return None,
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(parsed) = Url::parse(origin.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    parsed.host_str().map(str::to_ascii_lowercase).is_some_and(|host| {
+        matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+    })
+}
+
+fn is_origin_allowed(origin: &str, allowed_origins_env: Option<&str>) -> bool {
+    if is_loopback_origin(origin) {
+        return true;
+    }
+    let Some(normalized) = normalize_origin(origin) else {
+        return false;
+    };
+    allowed_origins_env
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .filter_map(normalize_origin)
+        .any(|allowed| allowed == normalized)
+}
+
+fn cors(mut response: Response, allowed_origin: Option<&str>) -> Result<Response> {
     let headers = response.headers_mut();
-    headers.set("Access-Control-Allow-Origin", "*")?;
-    headers.set(
-        "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-API-Key, Mcp-Session-Id",
-    )?;
-    headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
-    headers.set("Access-Control-Expose-Headers", "Mcp-Session-Id")?;
+    if let Some(origin) = allowed_origin {
+        headers.set("Access-Control-Allow-Origin", origin)?;
+        headers.set("Vary", "Origin")?;
+        headers.set(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+        )?;
+        headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")?;
+        headers.set("Access-Control-Expose-Headers", "Mcp-Session-Id")?;
+    }
     Ok(response)
 }
 
-fn json_response(value: &Value) -> Result<Response> {
-    cors(Response::from_json(value)?)
+fn json_response(value: &Value, allowed_origin: Option<&str>) -> Result<Response> {
+    cors(Response::from_json(value)?, allowed_origin)
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Response {
-    json_response(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message }
-    }))
+fn rpc_error(id: Value, code: i64, message: &str, allowed_origin: Option<&str>) -> Response {
+    json_response(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        }),
+        allowed_origin,
+    )
     .unwrap_or_else(|_| Response::error("serialization failed", 500).unwrap())
 }
 
@@ -519,11 +584,31 @@ fn tool_error(message: String) -> Value {
     })
 }
 
+fn extract_bearer_token(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    let scheme = trimmed.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = trimmed.get(6..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 fn authorized(req: &Request, env: &Env) -> bool {
-    let expected = ["MTR_MCP_API_KEY", "MTR_API_KEY", "MTR_AUTH_TOKEN"]
-        .iter()
-        .find_map(|name| env.var(name).ok().map(|value| value.to_string()))
-        .filter(|value| !value.trim().is_empty());
+    let expected = [
+        "MCP_API_KEY",
+        "MTR_MCP_API_KEY",
+        "MTR_API_KEY",
+        "MTR_AUTH_TOKEN",
+    ]
+    .iter()
+    .find_map(|name| env.var(name).ok().map(|value| value.to_string()))
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
     let Some(expected) = expected else {
         return true;
     };
@@ -532,8 +617,14 @@ fn authorized(req: &Request, env: &Env) -> bool {
         .get("Authorization")
         .ok()
         .flatten()
-        .and_then(|value| value.strip_prefix("Bearer ").map(str::to_string));
-    let api_key = req.headers().get("X-API-Key").ok().flatten();
+        .and_then(|value| extract_bearer_token(&value).map(str::to_string));
+    let api_key = req
+        .headers()
+        .get("X-API-Key")
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     bearer.is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
         || api_key.is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
 }
@@ -549,7 +640,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-async fn handle_rpc(req: Request) -> Result<Response> {
+async fn handle_rpc(req: Request, allowed_origin: Option<&str>) -> Result<Response> {
     let mut req = req;
     let payload: Value = match req.json().await {
         Ok(payload) => payload,
@@ -558,6 +649,7 @@ async fn handle_rpc(req: Request) -> Result<Response> {
                 Value::Null,
                 -32700,
                 &format!("Parse error: {error}"),
+                allowed_origin,
             ));
         }
     };
@@ -571,14 +663,14 @@ async fn handle_rpc(req: Request) -> Result<Response> {
                 responses.push(response);
             }
         }
-        return json_response(&Value::Array(responses));
+        return json_response(&Value::Array(responses), allowed_origin);
     }
 
     let response = handle_one(payload).await;
     if response.is_null() {
-        cors(Response::empty()?.with_status(202))
+        cors(Response::empty()?.with_status(202), allowed_origin)
     } else {
-        json_response(&response)
+        json_response(&response, allowed_origin)
     }
 }
 
@@ -645,44 +737,81 @@ async fn handle_one(payload: Value) -> Value {
 #[worker::event(fetch)]
 async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
+    let allowed_origins_env = env
+        .var("MCP_ALLOWED_ORIGINS")
+        .ok()
+        .map(|value| value.to_string());
+    let origin = req.headers().get("Origin").ok().flatten();
+    if let Some(ref origin_value) = origin
+        && !is_origin_allowed(origin_value, allowed_origins_env.as_deref())
+    {
+        return Response::error("origin not allowed", 403);
+    }
+    let allowed_origin = origin.as_deref();
 
     if req.method() == Method::Options {
-        return cors(Response::empty()?.with_status(204));
+        return cors(Response::empty()?.with_status(204), allowed_origin);
     }
 
     if path == "/health" {
-        return json_response(&json!({
-            "status": "ok",
-            "service": "mtr-hk",
-            "transport": "streamable-http",
-            "runtime": "cloudflare-workers"
-        }));
+        return json_response(
+            &json!({
+                "status": "ok",
+                "service": "mtr-hk",
+                "transport": "streamable-http",
+                "runtime": "cloudflare-workers"
+            }),
+            allowed_origin,
+        );
     }
 
     if path != "/mcp" && !path.starts_with("/mcp/") {
-        return cors(Response::error("Not found", 404)?);
+        return cors(Response::error("Not found", 404)?, allowed_origin);
     }
 
     if req.method() != Method::Post {
-        return cors(Response::error("Use POST for Streamable HTTP MCP", 405)?);
+        return cors(
+            Response::error("Use POST for Streamable HTTP MCP", 405)?,
+            allowed_origin,
+        );
     }
 
     if !authorized(&req, &env) {
-        return cors(Response::error("unauthorized", 401)?);
+        return cors(Response::error("unauthorized", 401)?, allowed_origin);
     }
 
     // handle_rpc consumes the body; notifications still return an empty 202.
-    handle_rpc(req).await
+    handle_rpc(req, allowed_origin).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use super::{constant_time_eq, extract_bearer_token, is_origin_allowed};
 
     #[test]
     fn api_keys_are_compared_without_early_exit() {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[test]
+    fn parses_case_insensitive_bearer() {
+        assert_eq!(extract_bearer_token("Bearer secret"), Some("secret"));
+        assert_eq!(extract_bearer_token("bearer  secret "), Some("secret"));
+        assert_eq!(extract_bearer_token("Bearersecret"), None);
+    }
+
+    #[test]
+    fn validates_worker_origins() {
+        assert!(is_origin_allowed("http://localhost:3000", None));
+        assert!(is_origin_allowed("http://127.0.0.1:8080", None));
+        assert!(is_origin_allowed("http://[::1]:5173", None));
+        assert!(!is_origin_allowed("https://evil.example", None));
+        assert!(is_origin_allowed(
+            "https://app.example",
+            Some("https://app.example")
+        ));
+        assert!(!is_origin_allowed("null", Some("https://app.example")));
     }
 }

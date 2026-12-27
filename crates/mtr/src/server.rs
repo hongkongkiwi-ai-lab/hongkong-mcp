@@ -1,11 +1,12 @@
+use std::collections::HashSet;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -19,7 +20,6 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tower_http::cors::CorsLayer;
 
 use crate::app::App;
 use crate::http::HttpClient;
@@ -585,9 +585,221 @@ async fn health() -> axum::Json<Value> {
     }))
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct HttpConfig {
+    pub addr: SocketAddr,
+    pub api_key: Option<String>,
+    pub allow_unauthenticated: bool,
+    pub allowed_origins: Vec<String>,
+}
+
 #[derive(Clone)]
 struct AuthConfig {
     key: Option<String>,
+}
+
+#[derive(Clone)]
+struct OriginConfig {
+    allowed: Arc<HashSet<String>>,
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn ensure_bind_auth_policy(
+    ip: IpAddr,
+    has_api_key: bool,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    if has_api_key || ip.is_loopback() {
+        return Ok(());
+    }
+    if allow_unauthenticated {
+        eprintln!(
+            "Warning: binding MCP server to non-loopback address '{ip}' without API key authentication (--allow-unauthenticated / MCP_ALLOW_UNAUTHENTICATED)"
+        );
+        return Ok(());
+    }
+    bail!(
+        "refusing to bind MCP server to non-loopback address '{ip}' without an API key; set --api-key / MCP_API_KEY / MTR_MCP_API_KEY, bind to 127.0.0.1, or pass --allow-unauthenticated (MCP_ALLOW_UNAUTHENTICATED=1) to opt in"
+    )
+}
+
+fn normalize_origin(origin: &str) -> Option<String> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return None,
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(origin.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
+}
+
+fn build_origin_config(cli_origins: &[String], env_origins: Option<&str>) -> OriginConfig {
+    let mut allowed = HashSet::new();
+    for raw in cli_origins
+        .iter()
+        .map(String::as_str)
+        .chain(env_origins.into_iter().flat_map(|value| value.split(',')))
+    {
+        if let Some(normalized) = normalize_origin(raw) {
+            allowed.insert(normalized);
+        }
+    }
+    OriginConfig {
+        allowed: Arc::new(allowed),
+    }
+}
+
+impl OriginConfig {
+    fn is_allowed(&self, origin: &str) -> bool {
+        if is_loopback_origin(origin) {
+            return true;
+        }
+        normalize_origin(origin).is_some_and(|normalized| self.allowed.contains(&normalized))
+    }
+
+    fn allowed_hosts(&self) -> Vec<String> {
+        self.allowed
+            .iter()
+            .filter_map(|origin| reqwest::Url::parse(origin).ok())
+            .filter_map(|url| url.host_str().map(str::to_string))
+            .collect()
+    }
+}
+
+async fn validate_origin(
+    State(config): State<OriginConfig>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let origin_header = request
+        .headers()
+        .get(header::ORIGIN)
+        .map(|value| value.to_str().map(str::to_string));
+
+    let Some(origin_result) = origin_header else {
+        return next.run(request).await;
+    };
+
+    let Ok(raw_origin) = origin_result else {
+        return (StatusCode::FORBIDDEN, "invalid origin header").into_response();
+    };
+
+    if !config.is_allowed(&raw_origin) {
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
+
+    if request.method() == axum::http::Method::OPTIONS {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        let headers = response.headers_mut();
+        if let Ok(value) = HeaderValue::from_str(&raw_origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        }
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+            ),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Mcp-Session-Id"),
+        );
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&raw_origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Mcp-Session-Id"),
+    );
+    response
+}
+
+async fn enforce_body_limit(request: Request, next: Next) -> Response {
+    if let Some(len) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        && len > MAX_HTTP_BODY_BYTES
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    }
+    let (parts, body) = request.into_parts();
+    match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
+        Ok(bytes) => {
+            next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                .await
+        }
+        Err(_) => (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
+    }
+}
+
+fn extract_bearer_token(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    let scheme = trimmed.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = trimmed.get(6..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
 }
 
 async fn require_api_key(
@@ -605,12 +817,14 @@ async fn require_api_key(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(extract_bearer_token)
         .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
         || request
             .headers()
             .get("x-api-key")
             .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()));
     if authorized {
         next.run(request).await
@@ -621,6 +835,29 @@ async fn require_api_key(
             "unauthorized",
         )
             .into_response()
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }
 
@@ -721,17 +958,49 @@ pub async fn run_http(addr: SocketAddr) -> Result<()> {
 /// Serve MCP over the Streamable HTTP transport with an optional CLI `--api-key`
 /// that overrides `MCP_API_KEY` / `MTR_MCP_API_KEY` / `MTR_API_KEY` / `MTR_AUTH_TOKEN`.
 pub async fn run_http_with_api_key(addr: SocketAddr, api_key: Option<String>) -> Result<()> {
-    let app = App::new()?;
-    let service = StreamableHttpService::new(
-        move || Ok(MtrServer::new(app.clone())),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
+    run_http_with_config(HttpConfig {
+        addr,
+        api_key,
+        allow_unauthenticated: false,
+        allowed_origins: Vec::new(),
+    })
+    .await
+}
 
-    let key = api_key
+/// Serve MCP over the Streamable HTTP transport with explicit bind, auth, and
+/// origin configuration.
+pub async fn run_http_with_config(config: HttpConfig) -> Result<()> {
+    let key = config
+        .api_key
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .or_else(configured_api_key);
+    let allow_unauthenticated =
+        config.allow_unauthenticated || env_truthy("MCP_ALLOW_UNAUTHENTICATED");
+    ensure_bind_auth_policy(config.addr.ip(), key.is_some(), allow_unauthenticated)?;
+
+    let origins = build_origin_config(
+        &config.allowed_origins,
+        std::env::var("MCP_ALLOWED_ORIGINS").ok().as_deref(),
+    );
+    let app = App::new()?;
+    let mut allowed_hosts = vec![
+        config.addr.ip().to_string(),
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "0.0.0.0".to_string(),
+        "[::1]".to_string(),
+        "[::]".to_string(),
+    ];
+    allowed_hosts.extend(origins.allowed_hosts());
+    let server_config = StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts);
+    let shutdown_token = server_config.cancellation_token.clone();
+    let service = StreamableHttpService::new(
+        move || Ok(MtrServer::new(app.clone())),
+        Arc::new(LocalSessionManager::default()),
+        server_config,
+    );
+
     let auth = AuthConfig { key };
     if auth.key.is_some() {
         eprintln!("mtr-hk MCP: API-key authentication enabled");
@@ -742,12 +1011,15 @@ pub async fn run_http_with_api_key(addr: SocketAddr, api_key: Option<String>) ->
     let router = Router::new()
         .route("/health", get(health))
         .merge(protected)
-        .layer(CorsLayer::permissive());
+        .layer(middleware::from_fn(enforce_body_limit))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(origins, validate_origin));
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(config.addr).await?;
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_token.cancel();
         })
         .await?;
     Ok(())
@@ -760,8 +1032,17 @@ pub async fn run_http_from_env() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, resolve_http_addr_from_sources};
-    use std::net::SocketAddr;
+    use super::{
+        AuthConfig, MAX_HTTP_BODY_BYTES, build_origin_config, constant_time_eq, enforce_body_limit,
+        ensure_bind_auth_policy, extract_bearer_token, require_api_key,
+        resolve_http_addr_from_sources, validate_origin,
+    };
+    use axum::Router;
+    use axum::extract::DefaultBodyLimit;
+    use axum::http::StatusCode;
+    use axum::middleware;
+    use axum::routing::post;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     #[test]
     fn compares_api_keys_without_early_exit() {
@@ -769,6 +1050,115 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
         assert!(!constant_time_eq(b"", b"secret"));
+    }
+
+    #[test]
+    fn parses_case_insensitive_bearer_and_trims() {
+        assert_eq!(extract_bearer_token("Bearer secret"), Some("secret"));
+        assert_eq!(extract_bearer_token("bearer   secret  "), Some("secret"));
+        assert_eq!(extract_bearer_token("BEARER\tsecret"), Some("secret"));
+        assert_eq!(extract_bearer_token("Bearer"), None);
+        assert_eq!(extract_bearer_token("Bearer   "), None);
+        assert_eq!(extract_bearer_token("Bearersecret"), None);
+    }
+
+    #[test]
+    fn enforces_non_loopback_bind_auth_policy() {
+        assert!(ensure_bind_auth_policy(IpAddr::V4(Ipv4Addr::LOCALHOST), false, false).is_ok());
+        assert!(ensure_bind_auth_policy(IpAddr::V6(Ipv6Addr::LOCALHOST), false, false).is_ok());
+        assert!(ensure_bind_auth_policy(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false, false).is_err());
+        assert!(
+            ensure_bind_auth_policy(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), false, false)
+                .is_err()
+        );
+        assert!(ensure_bind_auth_policy(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true, false).is_ok());
+        assert!(ensure_bind_auth_policy(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false, true).is_ok());
+    }
+
+    #[test]
+    fn validates_strict_origins() {
+        let origins = build_origin_config(
+            &["https://app.example.com".to_string()],
+            Some("https://admin.example.com:8443"),
+        );
+        assert!(origins.is_allowed("http://localhost"));
+        assert!(origins.is_allowed("http://localhost:3000"));
+        assert!(origins.is_allowed("http://127.0.0.1:8080"));
+        assert!(origins.is_allowed("http://[::1]:5173"));
+        assert!(origins.is_allowed("https://app.example.com"));
+        assert!(origins.is_allowed("https://admin.example.com:8443"));
+        assert!(!origins.is_allowed("https://evil.example.com"));
+        assert!(!origins.is_allowed("http://localhost.evil.com"));
+        assert!(!origins.is_allowed("http://127.0.0.1.evil.com"));
+        assert!(!origins.is_allowed("null"));
+        assert!(!origins.is_allowed("file:///etc/passwd"));
+        assert!(!origins.is_allowed("https://app.example.com/path"));
+    }
+
+    #[tokio::test]
+    async fn origin_auth_and_body_limit_middleware_enforce_security() {
+        let origins = build_origin_config(&["https://allowed.example".to_string()], None);
+        let auth = AuthConfig {
+            key: Some("top-secret".to_string()),
+        };
+        let app = Router::new()
+            .route("/mcp", post(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(auth, require_api_key))
+            .layer(middleware::from_fn(enforce_body_limit))
+            .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(origins, validate_origin));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+
+        // Foreign Origin rejected with 403 even with valid key
+        let resp = client
+            .post(&url)
+            .header("Origin", "https://evil.example")
+            .header("Authorization", "Bearer top-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+
+        // Allowed Origin + case-insensitive Bearer accepted
+        let resp = client
+            .post(&url)
+            .header("Origin", "https://allowed.example")
+            .header("Authorization", "bearer   top-secret ")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example")
+        );
+
+        // Oversized body (> 2 MiB) rejected with 413
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer top-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp).await.unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 413"),
+            "expected 413 response, got: {raw_resp}"
+        );
+
+        server.abort();
     }
 
     #[test]

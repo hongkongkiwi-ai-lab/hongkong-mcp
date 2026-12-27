@@ -16,6 +16,12 @@ struct Args {
     /// Static API key required on /mcp (overrides MCP_API_KEY / MTR_MCP_API_KEY).
     #[arg(long, value_name = "KEY")]
     api_key: Option<String>,
+    /// Explicitly allow binding to a non-loopback address without an API key.
+    #[arg(long)]
+    allow_unauthenticated: bool,
+    /// Comma-separated list of additional allowed Origin values for HTTP requests (extends MCP_ALLOWED_ORIGINS).
+    #[arg(long, value_delimiter = ',')]
+    allowed_origins: Vec<String>,
     /// Proxy URL (http, https, socks5, socks5h) overriding all proxy env vars.
     #[arg(long, value_name = "URL")]
     proxy: Option<String>,
@@ -35,7 +41,13 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(error) = mtr_hk::server::run_http_with_api_key(addr, args.api_key).await {
+    let config = mtr_hk::server::HttpConfig {
+        addr,
+        api_key: args.api_key,
+        allow_unauthenticated: args.allow_unauthenticated,
+        allowed_origins: args.allowed_origins,
+    };
+    if let Err(error) = mtr_hk::server::run_http_with_config(config).await {
         eprintln!("mtr-hk-mcp-http: {error}");
         std::process::exit(1);
     }
