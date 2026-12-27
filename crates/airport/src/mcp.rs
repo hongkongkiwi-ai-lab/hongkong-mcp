@@ -198,6 +198,7 @@ async fn serve_http(
         key: args
             .auth_token
             .clone()
+            .or_else(|| std::env::var("MCP_API_KEY").ok())
             .or_else(|| std::env::var("HKIA_MCP_API_KEY").ok())
             .or_else(|| std::env::var("HKIA_API_KEY").ok())
             .or_else(|| std::env::var("HKIA_AUTH_TOKEN").ok())
@@ -306,6 +307,7 @@ async fn serve_sse(
         key: args
             .auth_token
             .clone()
+            .or_else(|| std::env::var("MCP_API_KEY").ok())
             .or_else(|| std::env::var("HKIA_MCP_API_KEY").ok())
             .or_else(|| std::env::var("HKIA_API_KEY").ok())
             .or_else(|| std::env::var("HKIA_AUTH_TOKEN").ok())

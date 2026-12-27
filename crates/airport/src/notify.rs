@@ -21,10 +21,12 @@ pub async fn desktop(title: &str, body: &str) -> Result<()> {
 }
 
 pub async fn webhook(url: &str, payload: &Value) -> Result<()> {
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .context("building webhook client")?;
+    let http = crate::proxy::apply_proxy(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)),
+    )
+    .map_err(|error| anyhow!("{error}"))?
+    .build()
+    .context("building webhook client")?;
     let response = http
         .post(url)
         .json(payload)

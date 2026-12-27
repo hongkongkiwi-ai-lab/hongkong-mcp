@@ -754,11 +754,14 @@ pub struct AccessClient {
 
 impl AccessClient {
     pub fn new(ttl: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("building the airport access HTTP client")?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION"))),
+        )
+        .map_err(|error| anyhow::anyhow!(error))?
+        .build()
+        .context("building the airport access HTTP client")?;
         Ok(Self {
             http,
             ttl,

@@ -3,6 +3,7 @@ mod analytics;
 mod api;
 mod mcp;
 mod notify;
+mod proxy;
 mod reference;
 mod render;
 mod runway;
@@ -86,6 +87,14 @@ struct Cli {
     /// Override the watchlist config path
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Route outbound HTTP requests through this proxy URL (overrides proxy env vars)
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated hosts/CIDRs to bypass the proxy (overrides NO_PROXY)
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -510,6 +519,7 @@ async fn main() -> Result<()> {
     if cli.json && cli.csv {
         bail!("--json and --csv cannot be combined");
     }
+    proxy::set_cli_overrides(cli.proxy.clone(), cli.no_proxy.clone());
     match cli.command {
         Command::Departures(ref args) => {
             run_board(&cli, args, Direction::Departure).await?;

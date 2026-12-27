@@ -156,13 +156,14 @@ Apple's `container` runtime uses the same OCI image:
 ```bash
 container build -t hkia .
 container run --rm hkia departures --limit 10
-container run --rm -p 8787:8787 -e HKIA_MCP_API_KEY="$SECRET" \
+container run --rm -i hkia mcp
+container run --rm -p 8787:8787 -e MCP_API_KEY="$SECRET" \
   hkia mcp --transport http --host 0.0.0.0 --port 8787
 ```
 
 Or `docker compose up --build`. The compose file exposes port 8787 and mounts
 named volumes for the SQLite store and watchlist. If you expose the HTTP MCP
-transport beyond localhost, set `HKIA_MCP_API_KEY` (or use `--api-key`).
+transport beyond localhost, set `MCP_API_KEY` or `HKIA_MCP_API_KEY` (or use `--api-key`).
 
 ### Cloudflare Worker + Container
 
@@ -656,7 +657,8 @@ before exposing it to another machine.
 
 ```bash
 hkia mcp --transport http --api-key "$SECRET"
-# --auth-token is an alias; either env var works:
+# --auth-token is an alias; any of these env vars works:
+# MCP_API_KEY="$SECRET" hkia mcp --transport http
 # HKIA_MCP_API_KEY="$SECRET" hkia mcp --transport http
 # HKIA_AUTH_TOKEN="$SECRET" hkia mcp --transport http
 ```
@@ -752,9 +754,37 @@ serialized resource changes. For reliable push-style integrations, prefer
 | --- | --- |
 | `HKIA_API_BASE` | Override the feed base URL (default `https://www.hongkongairport.com/flightinfo-rest/rest`) |
 | `HKIA_WEATHER_URL` | Override the HKO warning endpoint |
-| `HKIA_MCP_API_KEY` | API key for HTTP/SSE MCP (`HKIA_API_KEY` and `HKIA_AUTH_TOKEN` are aliases) |
+| `MCP_API_KEY` | API key for HTTP/SSE MCP (`HKIA_MCP_API_KEY`, `HKIA_API_KEY`, and `HKIA_AUTH_TOKEN` are aliases) |
 | `HKIA_DATA_DIR` | Directory containing `hkia.db` |
 | `HKIA_CONFIG` | Watchlist TOML path |
+| `MCP_PROXY` | Outbound proxy URL for all schemes (`http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`) |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `SOCKS_PROXY` | Standard proxy environment variables (case-insensitive; uppercase checked first) |
+| `NO_PROXY` | Comma-separated hosts or CIDRs that bypass the proxy (case-insensitive) |
+| `MCP_PROXY_INSECURE` | Set to `1`, `true`, or `yes` to skip TLS certificate verification through intercepting proxies |
+
+### Outbound proxy
+
+All outbound HTTP requests (flight board, HKO weather, CAD ATIS runway, MTR/bus
+access APIs, and webhooks) support HTTP, HTTPS, and SOCKS proxies across CLI,
+MCP stdio, and MCP HTTP/SSE modes.
+
+Global CLI flags override all proxy environment variables:
+
+```bash
+hkia --proxy socks5h://user:pass@127.0.0.1:1080 --no-proxy localhost,127.0.0.1 departures
+hkia --proxy http://proxy.internal:8080 mcp --transport http --port 8787
+```
+
+Precedence (highest to lowest):
+
+1. `--proxy` and `--no-proxy` CLI flags
+2. `MCP_PROXY` / `mcp_proxy`
+3. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY` (uppercase before lowercase)
+
+When both a CLI flag (`--proxy` or `--no-proxy`) and a corresponding proxy
+environment variable are set, `hkia` prints a redacted warning to `stderr`
+(never `stdout`, preserving MCP stdio JSON-RPC framing) listing the overridden
+environment variable names without exposing credentials.
 
 ## Data limits and ATC
 
@@ -834,7 +864,8 @@ test the native artifact, and publish `SHA256SUMS`.
 Layout: `src/api.rs` (feed client, normalisation, delays, alerts, stats),
 `src/analytics.rs` (historical ranges), `src/store.rs` (SQLite),
 `src/watchlist.rs` (config and matching), `src/notify.rs` (desktop/webhook),
-`src/weather.rs` (HKO), `src/access.rs` (AEL and bus live clients, trip planner
+`src/proxy.rs` (unified outbound proxy config), `src/weather.rs` (HKO),
+`src/access.rs` (AEL and bus live clients, trip planner
 and dated reference data), `src/runway.rs` (CAD ATIS runway and wind),
 `src/render.rs` (tables/CSV), `src/mcp.rs`
 (transports, tools, resources), `src/main.rs` (CLI), `scripts/install.sh`

@@ -640,11 +640,14 @@ impl Client {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(25))
-            .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("building HTTP client")?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(25))
+                .user_agent(format!("hkia-rust/{}", env!("CARGO_PKG_VERSION"))),
+        )
+        .map_err(|error| anyhow::anyhow!(error))?
+        .build()
+        .context("building HTTP client")?;
         Ok(Self {
             http,
             base,
