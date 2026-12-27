@@ -50,6 +50,7 @@ impl SocifClient {
         let http = crate::proxy::apply_proxy(
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(15)),
         )
         .map_err(anyhow::Error::msg)?
@@ -63,13 +64,17 @@ impl SocifClient {
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
-        if self.ttl > Duration::ZERO
-            && let Ok(cache) = self.cache.lock()
-            && let Some(entry) = cache.get(path)
-            && entry.at.elapsed() < self.ttl
-        {
-            return serde_json::from_str(&entry.body)
-                .with_context(|| format!("cached JSON for {path}"));
+        if self.ttl > Duration::ZERO {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get(path)
+                && entry.at.elapsed() < self.ttl
+            {
+                return serde_json::from_str(&entry.body)
+                    .with_context(|| format!("cached JSON for {path}"));
+            }
         }
 
         let url = format!("{BASE}{path}");
@@ -93,9 +98,11 @@ impl SocifClient {
         }
         let value: Value =
             serde_json::from_str(&body).with_context(|| format!("parsing JSON from {url}"))?;
-        if self.ttl > Duration::ZERO
-            && let Ok(mut cache) = self.cache.lock()
-        {
+        if self.ttl > Duration::ZERO {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.insert(
                 path.to_string(),
                 CacheEntry {

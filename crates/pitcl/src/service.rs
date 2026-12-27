@@ -202,7 +202,6 @@ impl Service {
             ));
         }
         timetable::schedule(&info.code, direction, day)
-            .ok_or_else(|| anyhow!("no timetable configured for {code}"))
     }
 }
 

@@ -28,7 +28,10 @@ impl ResponseCache {
         if self.ttl == Duration::ZERO {
             return None;
         }
-        let entries = self.entries.lock().ok()?;
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = entries.get(key)?;
         (entry.at.elapsed() < self.ttl).then(|| entry.body.clone())
     }
@@ -37,15 +40,17 @@ impl ResponseCache {
         if self.ttl == Duration::ZERO {
             return;
         }
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(
-                key.into(),
-                Entry {
-                    at: Instant::now(),
-                    body,
-                },
-            );
-        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.insert(
+            key.into(),
+            Entry {
+                at: Instant::now(),
+                body,
+            },
+        );
     }
 }
 

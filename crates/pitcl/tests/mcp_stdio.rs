@@ -145,9 +145,25 @@ fn answers_initialize_tools_list_and_unknown_tool() {
         "an unknown tool must fail without killing the server: {unknown}"
     );
 
-    server.send(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }));
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "get_pitcl_guide",
+            "arguments": { "topic": "nonexistent-topic" }
+        }
+    }));
+    let tool_err = server.receive();
+    assert_eq!(tool_err["id"], 4);
+    assert_eq!(
+        tool_err["result"]["isError"], true,
+        "tool execution errors must return CallToolResult with isError: true: {tool_err}"
+    );
+
+    server.send(&json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }));
     let ping = server.receive();
-    assert_eq!(ping["id"], 4);
+    assert_eq!(ping["id"], 5);
     assert!(ping["result"].is_object());
 
     server.finish();

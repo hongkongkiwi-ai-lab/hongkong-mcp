@@ -18,6 +18,7 @@ ENV MAWAN_CACHE_DIR=/tmp/mawan-cache
 USER mawan
 EXPOSE 8788
 
-# Set MCP_API_KEY (or MAWAN_MCP_API_KEY) to require a bearer token / X-API-Key on /mcp.
+# Set MCP_API_KEY (or MAWAN_MCP_API_KEY / MAWAN_API_KEY) to require a bearer token / X-API-Key on /mcp.
+# Non-loopback binds refuse to start without an API key unless --allow-unauthenticated or MCP_ALLOW_UNAUTHENTICATED=1 is set.
 ENTRYPOINT ["mawan"]
 CMD ["mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8788"]

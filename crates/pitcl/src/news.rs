@@ -1,10 +1,11 @@
 //! Latest notices from the PITCL website.
 //!
 //! The site is a small PHP application with no JSON API, so the list and
-//! detail pages are parsed as HTML. Its TLS certificate does not match the
-//! hostname, hence `danger_accept_invalid_certs`; only public, read-only
-//! pages are fetched.
+//! detail pages are parsed as HTML. TLS certificate verification stays enabled
+//! by default; opt in with `PITCL_NEWS_INSECURE=1` (or `MCP_PROXY_INSECURE=1`)
+//! if the upstream certificate does not match the hostname.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -37,15 +38,23 @@ pub struct NewsClient {
 
 impl NewsClient {
     pub fn new(ttl: Duration) -> Result<Self> {
-        let http = crate::proxy::apply_proxy(
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .danger_accept_invalid_certs(true)
-                .timeout(Duration::from_secs(20)),
-        )
-        .map_err(anyhow::Error::msg)?
-        .build()
-        .context("building PITCL news client")?;
+        let mut builder = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20));
+        if is_insecure_news_enabled(|key| std::env::var(key).ok()) {
+            static NEWS_INSECURE_WARNED: OnceLock<()> = OnceLock::new();
+            NEWS_INSECURE_WARNED.get_or_init(|| {
+                eprintln!(
+                    "Warning: PITCL_NEWS_INSECURE is enabled; TLS certificate verification is disabled for PITCL news"
+                );
+            });
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let http = crate::proxy::apply_proxy(builder)
+            .map_err(anyhow::Error::msg)?
+            .build()
+            .context("building PITCL news client")?;
         Ok(Self {
             http,
             cache: ResponseCache::new(ttl),
@@ -132,6 +141,18 @@ impl NewsClient {
         self.cache.insert(url, body.clone());
         Ok(body)
     }
+}
+
+fn is_insecure_news_enabled<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup("PITCL_NEWS_INSECURE").is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
 }
 
 fn detail_url(lang: &str, id: u32) -> String {

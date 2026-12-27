@@ -52,6 +52,7 @@ impl TrafficClient {
         let http = crate::proxy::apply_proxy(
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(20)),
         )
         .map_err(anyhow::Error::msg)?

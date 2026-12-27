@@ -10,6 +10,8 @@
 //! PITCL NR330/NR332/NR334/NR338 timetables are fetched live from the
 //! operator's ETA backend instead; see `socif.rs`.
 
+use anyhow::{Result, anyhow};
+
 use crate::data::LAST_VERIFIED;
 use crate::model::{
     DayType, DirectionInfo, Fare, Frequency, OfficialStop, OfficialStops, RouteInfo, Schedule,
@@ -414,14 +416,20 @@ fn canonical(code: &str) -> Option<&'static str> {
         .find(|route| route.eq_ignore_ascii_case(code))
 }
 
-fn exact(route: &str, seq: u8, day: DayType, times: &[&str], note: impl Into<String>) -> Schedule {
-    let info = self::route(route).expect("known route");
+fn exact(
+    route: &str,
+    seq: u8,
+    day: DayType,
+    times: &[&str],
+    note: impl Into<String>,
+) -> Result<Schedule> {
+    let info = self::route(route).ok_or_else(|| anyhow!("unknown route {route}"))?;
     let direction = info
         .directions
         .iter()
         .find(|direction| direction.seq == seq)
-        .expect("known direction");
-    Schedule {
+        .ok_or_else(|| anyhow!("unknown direction {seq} for route {route}"))?;
+    Ok(Schedule {
         route: route.to_string(),
         direction: seq,
         direction_en: direction.name_en(),
@@ -435,7 +443,7 @@ fn exact(route: &str, seq: u8, day: DayType, times: &[&str], note: impl Into<Str
         effective: info.effective.clone(),
         last_verified: info.last_verified.clone(),
         note: Some(note.into()),
-    }
+    })
 }
 
 fn frequency(
@@ -444,13 +452,13 @@ fn frequency(
     day: DayType,
     rows: &[(&str, Option<&str>, u32, u32)],
     note: impl Into<String>,
-) -> Schedule {
-    let info = self::route(route).expect("known route");
+) -> Result<Schedule> {
+    let info = self::route(route).ok_or_else(|| anyhow!("unknown route {route}"))?;
     let direction = info
         .directions
         .iter()
         .find(|direction| direction.seq == seq)
-        .expect("known direction");
+        .ok_or_else(|| anyhow!("unknown direction {seq} for route {route}"))?;
     let frequencies: Vec<Frequency> = rows
         .iter()
         .map(|(start, end, min, max)| Frequency {
@@ -460,7 +468,7 @@ fn frequency(
             max_minutes: Some(*max),
         })
         .collect();
-    Schedule {
+    Ok(Schedule {
         route: route.to_string(),
         direction: seq,
         direction_en: direction.name_en(),
@@ -474,7 +482,7 @@ fn frequency(
         effective: info.effective.clone(),
         last_verified: info.last_verified.clone(),
         note: Some(note.into()),
-    }
+    })
 }
 
 const NR338S_WEEKDAY_PI: &[&str] = &[
@@ -508,13 +516,13 @@ const NR331S_DAILY_PI: &[&str] = &[
     "21:45", "22:15", "22:45", "23:15",
 ];
 
-pub fn schedule(code: &str, seq: u8, day: DayType) -> Option<Schedule> {
-    let code = canonical(code)?;
+pub fn schedule(code: &str, seq: u8, day: DayType) -> Result<Schedule> {
+    let code = canonical(code).ok_or_else(|| anyhow!("no timetable configured for {code}"))?;
     if seq != 1 && seq != 2 {
-        return None;
+        return Err(anyhow!("unknown direction {seq} for route {code}"));
     }
     let weekday = day == DayType::Weekday;
-    Some(match code {
+    match code {
         "NR338S" => {
             let times = match (weekday, seq) {
                 (true, 1) => NR338S_WEEKDAY_PI,
@@ -616,8 +624,8 @@ pub fn schedule(code: &str, seq: u8, day: DayType) -> Option<Schedule> {
                 )
             }
         }
-        _ => return None,
-    })
+        _ => Err(anyhow!("no timetable configured for {code}")),
+    }
 }
 
 #[cfg(test)]
@@ -696,5 +704,15 @@ mod tests {
         assert_eq!(info.official_stops.len(), 2);
         assert_eq!(info.official_stops[0].stops.len(), 5);
         assert_eq!(info.official_stops[1].stops.len(), 5);
+    }
+
+    #[test]
+    fn unknown_route_or_direction_returns_error_instead_of_panicking() {
+        assert!(schedule("UNKNOWN", 1, DayType::Weekday).is_err());
+        assert!(schedule("NR338S", 9, DayType::Weekday).is_err());
+        assert!(exact("UNKNOWN", 1, DayType::Weekday, &[], "test").is_err());
+        assert!(exact("NR338S", 9, DayType::Weekday, &[], "test").is_err());
+        assert!(frequency("UNKNOWN", 1, DayType::Weekday, &[], "test").is_err());
+        assert!(frequency("NR338S", 9, DayType::Weekday, &[], "test").is_err());
     }
 }
