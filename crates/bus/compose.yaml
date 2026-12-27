@@ -6,6 +6,14 @@ services:
     entrypoint: ["hkbus"]
     command: ["mcp"]
 
+  http:
+    build: .
+    image: hkbus:local
+    ports:
+      - "8080:8080"
+    entrypoint: ["hkbus"]
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+
   cli:
     profiles: ["cli"]
     build: .

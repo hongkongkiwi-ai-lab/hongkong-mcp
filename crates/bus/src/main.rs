@@ -2,6 +2,7 @@
 
 mod api;
 mod mcp;
+mod proxy;
 mod render;
 
 use anyhow::{Result, bail};
@@ -21,6 +22,12 @@ struct Cli {
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://). Overrides HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY/MCP_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated hostnames/CIDRs bypassing the proxy. Overrides NO_PROXY/no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -131,6 +138,18 @@ enum Command {
     },
     /// Run the MCP server over stdio.
     Mcp,
+    /// Run the MCP server over Streamable HTTP on /mcp with a /health endpoint.
+    Serve {
+        /// Bind address (use 0.0.0.0 inside containers).
+        #[arg(long, env = "HKBUS_MCP_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Port to listen on.
+        #[arg(long, env = "HKBUS_MCP_PORT", default_value_t = 8080)]
+        port: u16,
+        /// Optional Bearer / X-API-Key required on /mcp.
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -143,12 +162,23 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     let client = Client::new()?;
     match cli.command {
         Command::Update { check, force } => {
             update::run(check, force)?;
         }
         Command::Mcp => mcp::serve(client).await?,
+        Command::Serve {
+            host,
+            port,
+            api_key,
+        } => {
+            let api_key = api_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            mcp::serve_http(client, &host, port, api_key).await?;
+        }
         Command::RedMinibus { query, district } => {
             let routes = client.red_routes().await?;
             let needle = query.as_deref().map(str::to_lowercase);

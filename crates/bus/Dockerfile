@@ -14,6 +14,10 @@ RUN apt-get update \
 
 COPY --from=build /src/target/release/hkbus /usr/local/bin/hkbus
 
+ENV HKBUS_MCP_HOST=0.0.0.0
+ENV HKBUS_MCP_PORT=8080
+EXPOSE 8080
+
 USER app
 ENTRYPOINT ["hkbus"]
 CMD ["--help"]
