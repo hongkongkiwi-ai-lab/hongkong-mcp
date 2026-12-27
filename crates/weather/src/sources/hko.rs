@@ -378,6 +378,7 @@ impl ReqwestBackend {
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-weather-skill)"
             ))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20));
         let http = crate::proxy::apply_proxy(builder)
             .map_err(|message| anyhow::anyhow!(message))?
@@ -398,7 +399,7 @@ impl HttpBackend for ReqwestBackend {
             && let Some((at, body)) = self
                 .cache
                 .lock()
-                .expect("weather cache poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .get(url)
                 .cloned()
             && at.elapsed() < self.ttl
@@ -419,7 +420,7 @@ impl HttpBackend for ReqwestBackend {
         if self.ttl > Duration::ZERO {
             self.cache
                 .lock()
-                .expect("weather cache poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(url.to_string(), (Instant::now(), body.clone()));
         }
         Ok(body)
@@ -752,5 +753,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(warning.text(), "First line. Second line.");
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn recovers_from_poisoned_cache_mutex() {
+        let client = std::sync::Arc::new(Client::new(Duration::from_secs(60)).unwrap());
+        let poison = client.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = poison.http.cache.lock().unwrap();
+            guard.insert(
+                format!("{BASE}?dataType=rhrread&lang=en"),
+                (Instant::now(), r#"{"updateTime":"cached"}"#.to_string()),
+            );
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(client.http.cache.is_poisoned());
+        let value = client.fetch("rhrread", Lang::En).await.unwrap();
+        assert_eq!(value["updateTime"], "cached");
     }
 }

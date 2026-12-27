@@ -4,30 +4,50 @@
 //! subset the skills use: `initialize`, `ping`, `tools/list` and `tools/call`.
 //!
 //! Two behaviours matter more than the rest:
-//!
-//! - A tool that fails returns `{ "isError": true }` inside a successful
-//!   `tools/call` result. Returning a JSON-RPC error instead makes clients
-//!   drop the call (and sometimes the session), so upstream outages would look
-//!   like a broken server.
+//! - A tool that fails returns `"isError": true` inside a successful `tools/call`
+//!   result. Returning a JSON-RPC error instead makes clients drop the call (and
+//!   sometimes the session), so upstream outages would look like a broken server.
 //! - The server never builds a Tokio runtime of its own. It is an `async fn`
-//!   that the caller awaits, so a `#[tokio::main]` binary cannot panic with
+//!   that runs on the caller's `#[tokio::main]` so handlers cannot panic with
 //!   "Cannot start a runtime from within a runtime".
 //!
-//! Not implemented, on purpose: batch requests, prompts, resources, sampling,
-//! pagination and cancellation. A server that needs resources should use an
-//! SDK (the airport, MTR and Ma Wan skills use `rmcp`).
+//! Not implemented: prompts, resources, sampling, pagination and notifications.
+//! None of the weather, airport, MTR and Ma Wan skills use them.
 
 use std::future::Future;
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// Revision this server prefers.
+/// Latest MCP protocol revision this server can speak, newest first.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// Revisions this server can speak, newest first.
-pub const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
+/// Revisions this server accepts, newest first.
+pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Maximum allowed size of a single JSON-RPC stdio line (2 MiB).
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// MCP tool annotations describing read-only / side-effect characteristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
+impl ToolAnnotations {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only_hint,
+            "destructiveHint": self.destructive_hint,
+            "idempotentHint": self.idempotent_hint,
+            "openWorldHint": self.open_world_hint,
+        })
+    }
+}
 
 /// One tool advertised by `tools/list`.
 #[derive(Debug, Clone)]
@@ -35,6 +55,7 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    pub annotations: Option<ToolAnnotations>,
 }
 
 impl Tool {
@@ -47,32 +68,42 @@ impl Tool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            annotations: None,
         }
     }
 
-    /// The object placed in the `tools` array of `tools/list`.
+    pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.annotations = Some(annotations);
+        self
+    }
+
+    /// The object placed in the `tools` array of a `tools/list` response.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "name": self.name,
             "description": self.description,
-            "inputSchema": self.input_schema
-        })
+            "inputSchema": self.input_schema,
+        });
+        if let Some(annotations) = self.annotations
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("annotations".into(), annotations.to_json());
+        }
+        obj
     }
 }
 
-/// Pick the protocol revision to answer with.
-///
-/// A client that asks for a supported revision keeps it. Anything else gets
-/// the server's preferred revision, which is what the specification asks for.
+/// Pick the protocol revision to answer with. A client that asks for a
+/// supported revision keeps it. Anything else gets the server's preferred
+/// revision, which is what the specification asks for.
 pub fn negotiate(requested: Option<&str>) -> &'static str {
     requested
-        .filter(|value| SUPPORTED_VERSIONS.contains(value))
         .and_then(|value| {
             SUPPORTED_VERSIONS
                 .iter()
                 .find(|supported| **supported == value)
-                .copied()
         })
+        .copied()
         .unwrap_or(PROTOCOL_VERSION)
 }
 
@@ -83,19 +114,24 @@ pub fn initialize_result(requested: Option<&str>, server_name: &str, version: &s
         "capabilities": { "tools": {} },
         "serverInfo": {
             "name": server_name,
-            "version": version
+            "version": version,
         }
     })
 }
 
 /// Build the `tools/list` result.
 pub fn tools_result(tools: &[Tool]) -> Value {
-    json!({ "tools": tools.iter().map(Tool::to_json).collect::<Vec<_>>() })
+    let entries: Vec<Value> = tools.iter().map(Tool::to_json).collect();
+    json!({ "tools": entries })
 }
 
 /// A successful JSON-RPC response.
 pub fn success(id: Option<Value>, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
 }
 
 /// A JSON-RPC protocol error.
@@ -103,7 +139,7 @@ pub fn error(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": code, "message": message }
+        "error": { "code": code, "message": message },
     })
 }
 
@@ -121,7 +157,7 @@ pub fn tool_result(value: Value) -> Value {
     };
     let mut result = json!({
         "content": [{ "type": "text", "text": text }],
-        "isError": false
+        "isError": false,
     });
     if let Some(structured) = structured {
         result["structuredContent"] = structured;
@@ -129,45 +165,137 @@ pub fn tool_result(value: Value) -> Value {
     result
 }
 
-/// Wrap a tool failure as an `isError: true` result.
+/// Wrap a tool error as an `isError: true` result.
 pub fn tool_error(message: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": message }],
-        "isError": true
+        "isError": true,
     })
 }
 
-/// Serve one MCP session over stdin/stdout.
+/// Outcome of reading one bounded newline-delimited frame from stdio.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineRead {
+    Eof,
+    Line(String),
+    TooLarge,
+    InvalidUtf8,
+}
+
+/// Read one `\n`-terminated line up to `max_bytes`, draining any oversized remainder
+/// until `\n` or EOF so subsequent lines remain aligned.
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if exceeded {
+                return Ok(LineRead::TooLarge);
+            }
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            break;
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..pos];
+            if !exceeded {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(pos + 1);
+            if exceeded {
+                return Ok(LineRead::TooLarge);
+            }
+            break;
+        } else {
+            let len = available.len();
+            if !exceeded {
+                if buf.len().saturating_add(len) > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(LineRead::Line(line)),
+        Err(_) => Ok(LineRead::InvalidUtf8),
+    }
+}
+
+/// Serve one MCP session over stdin and stdout.
 ///
-/// `handler` receives the tool name and its arguments and returns either a
-/// payload ([`tool_result`]) or a human-readable failure ([`tool_error`]).
-/// Unknown tool names are rejected here, before the handler runs.
+/// The handler receives the tool name and its arguments and returns either a
+/// payload (`tool_result`) or a human-readable failure (`tool_error`). Unknown
+/// tool names are rejected here, before the handler runs.
 pub async fn serve_stdio<F, Fut>(
     server_name: &str,
     server_version: &str,
     tools: Vec<Tool>,
-    handler: F,
+    mut handler: F,
 ) -> Result<()>
 where
-    F: Fn(String, Value) -> Fut,
-    Fut: Future<Output = std::result::Result<Value, String>>,
+    F: FnMut(String, Value) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
 {
     let names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
 
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES).await? {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                write_frame(
+                    &mut stdout,
+                    &error(
+                        None,
+                        -32600,
+                        &format!("invalid request: line exceeds {MAX_STDIO_LINE_BYTES} bytes"),
+                    ),
+                )
+                .await?;
+                continue;
+            }
+            LineRead::InvalidUtf8 => {
+                write_frame(
+                    &mut stdout,
+                    &error(None, -32700, "parse error: invalid UTF-8"),
+                )
+                .await?;
+                continue;
+            }
+            LineRead::Line(line) => line,
+        };
+
+        if line.trim().is_empty() {
             continue;
         }
 
-        let request: Value = match serde_json::from_str(line) {
+        let request: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(cause) => {
-                write(
+                write_frame(
                     &mut stdout,
-                    error(None, -32700, &format!("parse error: {cause}")),
+                    &error(None, -32700, &format!("parse error: {cause}")),
                 )
                 .await?;
                 continue;
@@ -175,9 +303,9 @@ where
         };
 
         if request.is_array() {
-            write(
+            write_frame(
                 &mut stdout,
-                error(None, -32600, "batch requests are not supported"),
+                &error(None, -32600, "batch requests are not supported"),
             )
             .await?;
             continue;
@@ -228,15 +356,15 @@ where
             other => error(Some(id), -32601, &format!("method not found: {other}")),
         };
 
-        write(&mut stdout, response).await?;
+        write_frame(&mut stdout, &response).await?;
     }
 
     Ok(())
 }
 
-async fn write(stdout: &mut tokio::io::Stdout, response: Value) -> Result<()> {
+async fn write_frame(stdout: &mut tokio::io::Stdout, response: &Value) -> Result<()> {
     stdout
-        .write_all(serde_json::to_string(&response)?.as_bytes())
+        .write_all(serde_json::to_string(response)?.as_bytes())
         .await?;
     stdout.write_all(b"\n").await?;
     stdout.flush().await?;
@@ -248,16 +376,25 @@ mod tests {
     use super::*;
 
     fn tools() -> Vec<Tool> {
-        vec![Tool::new(
-            "hko_warnings",
-            "Active warnings",
-            json!({ "type": "object", "properties": {} }),
-        )]
+        vec![
+            Tool::new(
+                "hko_warnings",
+                "Active warnings",
+                json!({ "type": "object", "properties": {} }),
+            )
+            .with_annotations(ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            }),
+        ]
     }
 
     #[test]
     fn negotiates_known_versions_and_falls_back() {
         assert_eq!(negotiate(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate(Some("2025-03-26")), "2025-03-26");
         assert_eq!(negotiate(Some("2024-11-05")), "2024-11-05");
         assert_eq!(negotiate(Some("1999-01-01")), PROTOCOL_VERSION);
         assert_eq!(negotiate(None), PROTOCOL_VERSION);
@@ -278,7 +415,11 @@ mod tests {
         let listed = result["tools"].as_array().expect("tools array");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["name"], "hko_warnings");
-        assert_eq!(listed[0]["inputSchema"]["type"], "object");
+        assert!(listed[0]["inputSchema"].is_object());
+        assert_eq!(listed[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(listed[0]["annotations"]["destructiveHint"], false);
+        assert_eq!(listed[0]["annotations"]["idempotentHint"], true);
+        assert_eq!(listed[0]["annotations"]["openWorldHint"], true);
     }
 
     #[test]
@@ -290,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn json_payloads_carry_structured_content() {
+    fn object_payloads_carry_structured_content() {
         let result = tool_result(json!({ "count": 0, "warnings": [] }));
         assert_eq!(result["isError"], false);
         assert_eq!(result["structuredContent"]["count"], 0);
@@ -307,5 +448,27 @@ mod tests {
         let result = tool_result(Value::String("table".into()));
         assert_eq!(result["content"][0]["text"], "table");
         assert!(result.get("structuredContent").is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_enforces_limit_and_recovers() {
+        let data = b"ok\n0123456789abcdef\nafter\r\n";
+        let mut reader = BufReader::new(&data[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::Line("ok".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::TooLarge
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::Line("after".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::Eof
+        );
     }
 }
