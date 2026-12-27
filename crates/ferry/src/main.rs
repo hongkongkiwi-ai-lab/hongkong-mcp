@@ -2,14 +2,15 @@
 
 mod api;
 mod mcp;
+mod mcp_http;
+mod proxy;
 mod render;
+mod update;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use api::{Client, Operator};
-
-mod update;
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +23,14 @@ struct Cli {
     /// Print machine-readable JSON
     #[arg(long, global = true)]
     json: bool,
+
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://). Overrides MCP_PROXY/HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated host/domain bypass list. Overrides NO_PROXY/no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -68,15 +77,41 @@ enum Command {
     },
     /// Run the MCP server over stdio
     Mcp,
+    /// Run the MCP Streamable HTTP server (/mcp and /health)
+    #[command(alias = "mcp-http")]
+    Serve {
+        /// Bind address (use 0.0.0.0 inside containers)
+        #[arg(long, env = "HKFERRY_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port to listen on
+        #[arg(long, env = "HKFERRY_PORT", default_value_t = 8080)]
+        port: u16,
+        /// Optional Bearer / X-API-Key required on /mcp
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     let client = Client::new()?;
 
     if let Command::Mcp = cli.command {
         return mcp::serve(client).await;
+    }
+
+    if let Command::Serve {
+        host,
+        port,
+        api_key,
+    } = cli.command
+    {
+        let api_key = api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return mcp_http::serve(client, &host, port, api_key).await;
     }
 
     match cli.command {
@@ -153,7 +188,7 @@ async fn main() -> Result<()> {
         Command::Update { check, force } => {
             update::run(check, force)?;
         }
-        Command::Mcp => unreachable!(),
+        Command::Mcp | Command::Serve { .. } => unreachable!(),
     }
     Ok(())
 }

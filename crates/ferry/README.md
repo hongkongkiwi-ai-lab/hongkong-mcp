@@ -102,17 +102,29 @@ remarks are operator text; read the operator notice for a disruption.
 | CLI | `hkferry <command>` | Interactive use and shell scripts |
 | JSON | `<command>` with `--json` | `jq`, automation, other programs |
 | MCP stdio | `hkferry mcp` | Desktop and CLI MCP clients |
-| Container | `docker run --rm -i hkferry mcp` | No local Rust toolchain |
+| MCP Streamable HTTP | `hkferry serve --host 127.0.0.1 --port 8080` | Remote or containerised MCP clients (`/mcp` + `/health`) |
+| Container | `docker run --rm -i hkferry mcp` | Docker or Apple Container without a local Rust toolchain |
 
-### MCP and authentication
+### Proxy configuration
 
-This server is **stdio-only**: the client launches the process and speaks MCP
-over stdin/stdout. There is no listening port, so there is no network
-authentication layer and no API-key setting. Optional API keys in this project
-family apply only to servers that expose an HTTP transport. Keep the process
-local and let the MCP client manage it.
+All outbound HTTP requests support unified HTTP, HTTPS, and SOCKS5 (`socks5://`, `socks5h://`, `socks4://`, `socks4a://`) proxies across CLI, MCP stdio, MCP Streamable HTTP, Docker, and Apple Container.
 
-Typical client entry:
+Precedence (highest first):
+1. Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (comma-separated bypass list).
+2. `MCP_PROXY` (routes all schemes).
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY` (uppercase checked before lowercase).
+
+If both `--proxy` and any proxy environment variable are set, or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set, the CLI flag wins and a warning with redacted credentials is printed to `stderr` (never `stdout`, preserving MCP stdio JSON-RPC framing).
+
+```bash
+hkferry --proxy socks5h://127.0.0.1:1080 routes
+hkferry --proxy http://user:pass@proxy.example:8080 --no-proxy localhost,127.0.0.1 mcp
+MCP_PROXY=socks5h://127.0.0.1:1080 hkferry serve --host 127.0.0.1 --port 8080
+```
+
+### MCP stdio and Streamable HTTP
+
+**Stdio** (local MCP clients):
 
 ```json
 {
@@ -127,32 +139,44 @@ Typical client entry:
 
 If the client does not inherit `PATH`, use the absolute installed path.
 
-### Docker and Apple container
+**Streamable HTTP** (`/mcp` and `/health`):
+
+```bash
+hkferry serve --host 127.0.0.1 --port 8080
+# With optional API key (checked via Authorization: Bearer <key> or X-API-Key: <key>):
+MCP_API_KEY=your-secret hkferry serve --host 0.0.0.0 --port 8080
+```
+
+Environment variables `HKFERRY_HOST`, `HKFERRY_PORT`, and `MCP_API_KEY` configure the same options. When bound to a loopback address, `/mcp` enforces DNS-rebinding `Origin` checks; `/health` remains open for liveness probes.
+
+### Docker and Apple Container
 
 ```bash
 docker build -t hkferry .
 docker run --rm hkferry --help
-docker run --rm -i hkferry mcp          # stdio MCP
-docker compose run --rm stdio             # same, through Compose
+docker run --rm -i hkferry mcp                                  # stdio MCP
+docker run --rm -p 8080:8080 -e MCP_API_KEY=secret hkferry serve --host 0.0.0.0 --port 8080
+docker compose run --rm stdio                                   # stdio via Compose
+docker compose up http                                          # Streamable HTTP via Compose
 ```
 
-Apple's `container` runtime uses the same OCI image:
+Apple's `container` runtime uses the same multi-arch OCI image:
 
 ```bash
 container build -t hkferry .
 container run --rm hkferry --help
 container run --rm -i hkferry mcp
+container run --rm -p 8080:8080 -e MCP_API_KEY=secret hkferry serve --host 0.0.0.0 --port 8080
 ```
 
 The runtime image contains the release binary and CA certificates, runs as a
-non-root user, and defaults to `--help` so a bare `docker run` is harmless.
+non-root user, exposes port `8080`, and defaults to `--help` so a bare
+`docker run` is harmless.
 
 ### Cloudflare and WASM
 
-There is no Worker or WASM deployment. The binary talks directly to upstream
-HTTP APIs over TLS and uses a Tokio runtime; packaging it as a stdio server is
-the supported integration. A Worker would need a separate HTTP/JavaScript
-adapter and is out of scope for this repo.
+There is no Worker, Cloudflare Container, or WASM deployment. The binary talks directly to upstream
+HTTP APIs over TLS and uses a Tokio runtime; CLI, MCP stdio, MCP Streamable HTTP, Docker, and Apple Container are the supported modes.
 
 ### Releases
 

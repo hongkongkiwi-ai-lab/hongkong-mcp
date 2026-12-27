@@ -6,6 +6,18 @@ services:
     entrypoint: ["hkferry"]
     command: ["mcp"]
 
+  http:
+    build: .
+    image: hkferry:local
+    ports:
+      - "8080:8080"
+    environment:
+      HKFERRY_HOST: "0.0.0.0"
+      HKFERRY_PORT: "8080"
+      MCP_API_KEY: "${MCP_API_KEY:-}"
+    entrypoint: ["hkferry"]
+    command: ["serve"]
+
   cli:
     profiles: ["cli"]
     build: .

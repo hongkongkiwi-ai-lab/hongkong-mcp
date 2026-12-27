@@ -15,5 +15,6 @@ RUN apt-get update \
 COPY --from=build /src/target/release/hkferry /usr/local/bin/hkferry
 
 USER app
+EXPOSE 8080
 ENTRYPOINT ["hkferry"]
 CMD ["--help"]
