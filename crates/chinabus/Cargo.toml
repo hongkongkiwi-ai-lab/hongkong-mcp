@@ -14,6 +14,13 @@ categories = ["command-line-utilities"]
 name = "hkchinabus"
 path = "src/main.rs"
 
+[features]
+default = ["source-border", "source-coach", "source-ferry", "source-hsr"]
+source-border = []
+source-coach = []
+source-ferry = []
+source-hsr = []
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"

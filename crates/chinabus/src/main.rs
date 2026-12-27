@@ -5,6 +5,7 @@ mod mcp;
 mod mcp_http;
 mod proxy;
 mod render;
+mod sources;
 mod update;
 
 use anyhow::{Context, Result, bail};
