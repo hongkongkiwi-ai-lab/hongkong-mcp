@@ -193,6 +193,7 @@ impl ReqwestBackend {
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-bus-skill)"
             ))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
         let builder = crate::proxy::apply_proxy(builder).map_err(|e| anyhow::anyhow!(e))?;
         Ok(Self {
@@ -261,7 +262,7 @@ impl Client {
         if let Some((at, value)) = self
             .cache
             .lock()
-            .expect("bus cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(url)
             .cloned()
             && (now - at).to_std().is_ok_and(|elapsed| elapsed < ttl)
@@ -273,7 +274,7 @@ impl Client {
             serde_json::from_str(&body).with_context(|| format!("decoding {url}"))?;
         self.cache
             .lock()
-            .expect("bus cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(url.to_string(), (Utc::now(), value.clone()));
         Ok(value)
     }
@@ -283,7 +284,7 @@ impl Client {
         if let Some((at, body)) = self
             .html_cache
             .lock()
-            .expect("bus cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(url)
             .cloned()
             && (now - at)
@@ -295,7 +296,7 @@ impl Client {
         let body = self.http.get_text(url).await?;
         self.html_cache
             .lock()
-            .expect("bus cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(url.to_string(), (Utc::now(), body.clone()));
         Ok(body)
     }
@@ -608,6 +609,8 @@ impl Client {
         route: &str,
         direction: Option<&str>,
     ) -> Result<Vec<Stop>> {
+        let route = validate_url_segment("route", route)?;
+        let route = route.as_str();
         let raw = direction.map(str::to_string);
         let direction = raw.as_deref().map(kmb_bound);
         match operator {
@@ -615,10 +618,12 @@ impl Client {
                 let variants = self.kmb_variants(route, direction.as_deref()).await?;
                 let mut out = Vec::new();
                 for (bound, service_type) in variants {
+                    let encoded_service_type = validate_url_segment("service_type", &service_type)?;
                     let value = self
                         .get(
                             &format!(
-                                "{KMB}/route-stop/{route}/{}/{service_type}",
+                                "{KMB}/route-stop/{}/{}/{encoded_service_type}",
+                                percent_encode_component(route),
                                 kmb_word(&bound)
                             ),
                             Duration::from_secs(3600),
@@ -653,7 +658,10 @@ impl Client {
                 for direction in directions {
                     let value = self
                         .get(
-                            &format!("{CTB}/route-stop/CTB/{route}/{direction}"),
+                            &format!(
+                                "{CTB}/route-stop/CTB/{}/{direction}",
+                                percent_encode_component(route)
+                            ),
                             Duration::from_secs(3600),
                         )
                         .await?;
@@ -714,10 +722,13 @@ impl Client {
                 Ok(out)
             }
             Operator::Nlb => {
-                let route_id = self.nlb_route_id(route).await?;
+                let route_id = validate_url_segment("route_id", &self.nlb_route_id(route).await?)?;
                 let value = self
                     .get(
-                        &format!("{NLB}/stop.php?action=list&routeId={route_id}"),
+                        &format!(
+                            "{NLB}/stop.php?action=list&routeId={}",
+                            percent_encode_component(&route_id)
+                        ),
                         Duration::from_secs(3600),
                     )
                     .await?;
@@ -1044,6 +1055,8 @@ impl Client {
         stop_query: &str,
         direction: Option<&str>,
     ) -> Result<Vec<Eta>> {
+        let route = validate_url_segment("route", route)?;
+        let route = route.as_str();
         let raw = direction.map(str::to_string);
         let direction = raw.as_deref().map(kmb_bound);
         match operator {
@@ -1057,9 +1070,15 @@ impl Client {
                     else {
                         continue;
                     };
+                    let stop_id = validate_url_segment("stop_id", &stop_id)?;
+                    let encoded_service_type = validate_url_segment("service_type", &service_type)?;
                     let value = self
                         .get(
-                            &format!("{KMB}/eta/{stop_id}/{route}/{service_type}"),
+                            &format!(
+                                "{KMB}/eta/{}/{}/{encoded_service_type}",
+                                percent_encode_component(&stop_id),
+                                percent_encode_component(route)
+                            ),
                             Duration::from_secs(30),
                         )
                         .await?;
@@ -1095,9 +1114,14 @@ impl Client {
                     else {
                         continue;
                     };
+                    let stop_id = validate_url_segment("stop_id", &stop_id)?;
                     let value = self
                         .get(
-                            &format!("{CTB}/eta/CTB/{stop_id}/{route}"),
+                            &format!(
+                                "{CTB}/eta/CTB/{}/{}",
+                                percent_encode_component(&stop_id),
+                                percent_encode_component(route)
+                            ),
                             Duration::from_secs(30),
                         )
                         .await?;
@@ -1149,11 +1173,11 @@ impl Client {
                     else {
                         continue;
                     };
-                    let stop_id = row["stop_id"].to_string();
+                    let stop_id = validate_url_segment("stop_id", &row["stop_id"].to_string())?;
                     let stop_name = text(row, "name_en");
                     let value = self
                         .get(
-                            &format!("{GMB}/eta/stop/{stop_id}"),
+                            &format!("{GMB}/eta/stop/{}", percent_encode_component(&stop_id)),
                             Duration::from_secs(30),
                         )
                         .await?;
@@ -1182,10 +1206,13 @@ impl Client {
                 Ok(out)
             }
             Operator::Nlb => {
-                let route_id = self.nlb_route_id(route).await?;
+                let route_id = validate_url_segment("route_id", &self.nlb_route_id(route).await?)?;
                 let value = self
                     .get(
-                        &format!("{NLB}/stop.php?action=list&routeId={route_id}"),
+                        &format!(
+                            "{NLB}/stop.php?action=list&routeId={}",
+                            percent_encode_component(&route_id)
+                        ),
                         Duration::from_secs(3600),
                     )
                     .await?;
@@ -1197,12 +1224,14 @@ impl Client {
                 }) else {
                     bail!("NLB route {route} has no stop matching {stop_query:?}");
                 };
-                let stop_id = row["stopId"].to_string();
+                let stop_id = validate_url_segment("stop_id", &row["stopId"].to_string())?;
                 let stop_name = text(row, "stopName_e");
                 let value = self
                     .get(
                         &format!(
-                            "{NLB}/stop.php?action=estimatedArrivals&routeId={route_id}&stopId={stop_id}&language=en"
+                            "{NLB}/stop.php?action=estimatedArrivals&routeId={}&stopId={}&language=en",
+                            percent_encode_component(&route_id),
+                            percent_encode_component(&stop_id)
                         ),
                         Duration::from_secs(30),
                     )
@@ -1288,9 +1317,10 @@ impl Client {
     }
 
     async fn kmb_stop(&self, stop_id: &str) -> Result<(String, Option<f64>, Option<f64>)> {
+        let stop_id = validate_url_segment("stop_id", stop_id)?;
         let value = self
             .get(
-                &format!("{KMB}/stop/{stop_id}"),
+                &format!("{KMB}/stop/{}", percent_encode_component(&stop_id)),
                 Duration::from_secs(86_400),
             )
             .await?;
@@ -1309,11 +1339,15 @@ impl Client {
         service_type: &str,
         query: &str,
     ) -> Result<Option<(String, String)>> {
+        let route = validate_url_segment("route", route)?;
+        let service_type = validate_url_segment("service_type", service_type)?;
         let value = self
             .get(
                 &format!(
-                    "{KMB}/route-stop/{route}/{}/{service_type}",
-                    kmb_word(bound)
+                    "{KMB}/route-stop/{}/{}/{}",
+                    percent_encode_component(&route),
+                    kmb_word(bound),
+                    percent_encode_component(&service_type)
                 ),
                 Duration::from_secs(3600),
             )
@@ -1329,9 +1363,10 @@ impl Client {
     }
 
     async fn ctb_stop(&self, stop_id: &str) -> Result<(String, Option<f64>, Option<f64>)> {
+        let stop_id = validate_url_segment("stop_id", stop_id)?;
         let value = self
             .get(
-                &format!("{CTB}/stop/{stop_id}"),
+                &format!("{CTB}/stop/{}", percent_encode_component(&stop_id)),
                 Duration::from_secs(86_400),
             )
             .await?;
@@ -1349,9 +1384,13 @@ impl Client {
         direction: &str,
         query: &str,
     ) -> Result<Option<(String, String)>> {
+        let route = validate_url_segment("route", route)?;
         let value = self
             .get(
-                &format!("{CTB}/route-stop/CTB/{route}/{direction}"),
+                &format!(
+                    "{CTB}/route-stop/CTB/{}/{direction}",
+                    percent_encode_component(&route)
+                ),
                 Duration::from_secs(3600),
             )
             .await?;
@@ -1366,10 +1405,12 @@ impl Client {
     }
 
     async fn gmb_variants(&self, route: &str) -> Result<(String, i64, Vec<(i64, String)>)> {
+        let route = validate_url_segment("route", route)?;
+        let encoded_route = percent_encode_component(&route);
         for region in ["HKI", "KLN", "NT"] {
             let Ok(value) = self
                 .get(
-                    &format!("{GMB}/route/{region}/{route}"),
+                    &format!("{GMB}/route/{region}/{encoded_route}"),
                     Duration::from_secs(3600),
                 )
                 .await
@@ -1414,6 +1455,38 @@ impl Client {
         )
         .await
     }
+}
+
+fn validate_url_segment(field: &str, value: &str) -> Result<String> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        bail!("invalid {field}: contains control characters");
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        bail!("invalid {field}: must be between 1 and 64 characters");
+    }
+    if trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@' | b'&' | b'=')
+                || b.is_ascii_whitespace()
+        })
+    {
+        bail!("invalid {field}: contains disallowed URL characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 fn text(value: &Value, key: &str) -> String {
@@ -2236,5 +2309,21 @@ mod tests {
         let index = synthetic_index();
         let matches = matching_stops(&index, "Charlie");
         assert_eq!(matches[0].1, "Charlie Bay");
+    }
+
+    #[test]
+    fn url_segment_validation_rejects_traversal_and_injection() {
+        assert_eq!(validate_url_segment("route", "962X").unwrap(), "962X");
+        assert_eq!(
+            validate_url_segment("stop_id", "BFA3460955AC820C").unwrap(),
+            "BFA3460955AC820C"
+        );
+        assert!(validate_url_segment("route", "").is_err());
+        assert!(validate_url_segment("route", "../admin").is_err());
+        assert!(validate_url_segment("route", "1A/evil").is_err());
+        assert!(validate_url_segment("route", "1A?foo=bar").is_err());
+        assert!(validate_url_segment("route", "1A#frag").is_err());
+        assert!(validate_url_segment("route", "1A\r\n").is_err());
+        assert!(validate_url_segment("stop_id", "123&action=evil").is_err());
     }
 }

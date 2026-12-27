@@ -147,6 +147,12 @@ enum Command {
         /// Optional Bearer / X-API-Key required on /mcp.
         #[arg(long, env = "MCP_API_KEY")]
         api_key: Option<String>,
+        /// Allow binding HTTP to a non-loopback address without an API key (also MCP_ALLOW_UNAUTHENTICATED=1)
+        #[arg(long = "allow-unauthenticated")]
+        allow_unauthenticated: bool,
+        /// Comma-separated additional allowed HTTP Origin values (also MCP_ALLOWED_ORIGINS)
+        #[arg(long = "allowed-origins", value_name = "ORIGINS")]
+        allowed_origins: Option<String>,
     },
 }
 
@@ -171,11 +177,31 @@ async fn run() -> Result<()> {
             host,
             port,
             api_key,
+            allow_unauthenticated,
+            allowed_origins,
         } => {
             let api_key = api_key
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            mcp::serve_http(client, &host, port, api_key).await?;
+            let allow_unauthenticated = allow_unauthenticated
+                || std::env::var("MCP_ALLOW_UNAUTHENTICATED")
+                    .ok()
+                    .is_some_and(|value| mcp::env_flag_truthy(&value));
+            let allowed_origins = allowed_origins
+                .or_else(|| std::env::var("MCP_ALLOWED_ORIGINS").ok())
+                .map(|raw| mcp::parse_allowed_origins(&raw))
+                .unwrap_or_default();
+            mcp::serve_http_with_options(
+                client,
+                &host,
+                port,
+                mcp::HttpOptions {
+                    api_key,
+                    allow_unauthenticated,
+                    allowed_origins,
+                },
+            )
+            .await?;
         }
         Command::RedMinibus { query, district } => {
             let routes = client.red_routes().await?;

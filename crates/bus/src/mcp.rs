@@ -1,11 +1,13 @@
 //! MCP server over stdio and Streamable HTTP (`/mcp` + `/health`).
 
 #[cfg(feature = "native")]
+use std::net::IpAddr;
+#[cfg(feature = "native")]
 use std::sync::Arc;
 
-#[cfg(feature = "native")]
-use anyhow::Context;
 use anyhow::Result;
+#[cfg(feature = "native")]
+use anyhow::{Context, bail};
 #[cfg(feature = "native")]
 use axum::{
     Router,
@@ -17,39 +19,164 @@ use axum::{
 };
 use serde_json::{Value, json};
 #[cfg(feature = "native")]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::api::{Client, Operator, RED_MINIBUS};
 use crate::render;
 
 #[cfg(feature = "native")]
 const MAX_BODY: usize = 1024 * 1024;
+#[cfg(feature = "native")]
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05"];
+
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Default)]
+pub struct HttpOptions {
+    pub api_key: Option<String>,
+    pub allow_unauthenticated: bool,
+    pub allowed_origins: Vec<String>,
+}
+
+#[cfg(feature = "native")]
+pub fn env_flag_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(feature = "native")]
+pub fn parse_allowed_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(feature = "native")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            let line = String::from_utf8(buf)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            return Ok(BoundedLine::Line(line));
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..newline_pos];
+            if !too_long {
+                let effective = chunk.strip_suffix(b"\r").unwrap_or(chunk);
+                if buf.len() + effective.len() > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(effective);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            let line = String::from_utf8(buf)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            return Ok(BoundedLine::Line(line));
+        }
+        let len = available.len();
+        if !too_long {
+            if buf.len() + len > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
 
 #[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let request = match serde_json::from_str::<Value>(line) {
-            Ok(request) => request,
-            Err(error) => {
-                let response = parse_error(&error.to_string());
+    loop {
+        match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("invalid request: line exceeds {MAX_STDIO_LINE_BYTES} bytes")
+                    }
+                });
                 stdout
                     .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
                     .await?;
                 stdout.flush().await?;
-                continue;
             }
-        };
-        if let Some(response) = handle_request(&client, request).await {
-            stdout
-                .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
-                .await?;
-            stdout.flush().await?;
+            BoundedLine::Line(line) => {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let request = match serde_json::from_str::<Value>(line) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        let response = parse_error(&error.to_string());
+                        stdout
+                            .write_all(
+                                format!("{}\n", serde_json::to_string(&response)?).as_bytes(),
+                            )
+                            .await?;
+                        stdout.flush().await?;
+                        continue;
+                    }
+                };
+                if request.is_array() {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32600,
+                            "message": "invalid request: JSON-RPC batches are not supported"
+                        }
+                    });
+                    stdout
+                        .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
+                        .await?;
+                    stdout.flush().await?;
+                    continue;
+                }
+                if let Some(response) = handle_request(&client, request).await {
+                    stdout
+                        .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
+                        .await?;
+                    stdout.flush().await?;
+                }
+            }
         }
     }
     Ok(())
@@ -63,14 +190,26 @@ pub fn parse_error(message: &str) -> Value {
     })
 }
 
+fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
+    let requested = params
+        .and_then(|value| value.get("protocolVersion"))
+        .and_then(Value::as_str);
+    requested
+        .and_then(|version| SUPPORTED_VERSIONS.iter().copied().find(|&v| v == version))
+        .unwrap_or(PROTOCOL_VERSION)
+}
+
 pub async fn handle_request(client: &Client, request: Value) -> Option<Value> {
-    let id = request.get("id")?.clone();
     let method = request["method"].as_str().unwrap_or_default();
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let id = request.get("id")?.clone();
     let response = match method {
         "initialize" => result(
             id,
             json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": negotiate_protocol_version(request.get("params")),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "hongkong-bus", "version": env!("CARGO_PKG_VERSION")}
             }),
@@ -104,7 +243,7 @@ pub async fn handle_request(client: &Client, request: Value) -> Option<Value> {
 struct HttpState {
     client: Arc<Client>,
     api_key: Option<Arc<String>>,
-    allow_any_origin: bool,
+    allowed_origins: Arc<Vec<ParsedOrigin>>,
 }
 
 #[cfg(feature = "native")]
@@ -116,55 +255,115 @@ fn content_type_is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
-/// DNS-rebinding protection for loopback bindings: allow requests without an
-/// `Origin` header, or with an `Origin` pointing strictly to `localhost`,
-/// `127.0.0.1`, or `[::1]` over `http://` or `https://`.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+#[cfg(feature = "native")]
+fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    if authority.is_empty()
+        || authority.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+        })
+    {
+        return None;
+    }
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let ip: IpAddr = addr.parse().ok()?;
+        if !matches!(ip, IpAddr::V6(_)) {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (ip.to_string(), port)
+    } else {
+        let mut parts = authority.split(':');
+        let raw_host = parts.next()?;
+        let port = parts.next();
+        if parts.next().is_some()
+            || raw_host.is_empty()
+            || !raw_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        (raw_host.to_ascii_lowercase(), port)
+    };
+    let port = match port_str {
+        None => None,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = raw.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        }
+    };
+    Some((host, port))
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn parse_origin(origin: &str) -> Option<ParsedOrigin> {
+    if origin.is_empty()
+        || origin
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (scheme, authority) = origin.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (host, port) = parse_host_port(authority)?;
+    Some(ParsedOrigin { scheme, host, port })
+}
+
+#[cfg(feature = "native")]
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// DNS-rebinding protection: allow requests without an `Origin` header,
+/// with an `Origin` pointing strictly to loopback, or matching explicit allowed origins.
 #[cfg(feature = "native")]
 pub fn valid_origin(headers: &HeaderMap) -> bool {
+    valid_origin_with_allowed(headers, &[])
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn valid_origin_with_allowed(
+    headers: &HeaderMap,
+    extra_allowed: &[ParsedOrigin],
+) -> bool {
     let Some(raw) = headers.get("origin") else {
         return true;
     };
     let Ok(origin) = raw.to_str() else {
         return false;
     };
-    let origin = origin.trim();
-    let rest = if let Some(r) = origin.strip_prefix("http://") {
-        r
-    } else if let Some(r) = origin.strip_prefix("https://") {
-        r
-    } else if origin.len() >= 7 && origin[..7].eq_ignore_ascii_case("http://") {
-        &origin[7..]
-    } else if origin.len() >= 8 && origin[..8].eq_ignore_ascii_case("https://") {
-        &origin[8..]
-    } else {
+    let Some(parsed) = parse_origin(origin) else {
         return false;
     };
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('@')
-    {
-        return false;
-    }
-    if let Some(after_v6) = rest.strip_prefix("[::1]") {
-        if after_v6.is_empty() {
-            return true;
-        }
-        return after_v6
-            .strip_prefix(':')
-            .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
-    }
-    let (host, port) = match rest.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (rest, None),
-    };
-    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
-    let port_ok = match port {
-        None => true,
-        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok(),
-    };
-    host_ok && port_ok
+    is_loopback_host(&parsed.host) || extra_allowed.contains(&parsed)
 }
 
 #[cfg(feature = "native")]
@@ -182,9 +381,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(feature = "native")]
 fn authorized(headers: &HeaderMap, expected_key: &str) -> bool {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
+        && let Some((scheme, token)) = auth.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
         && constant_time_eq(token.trim().as_bytes(), expected_key.as_bytes())
     {
         return true;
@@ -224,22 +422,62 @@ async fn handle_mcp_http(
     if !content_type_is_json(&headers) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let response = match serde_json::from_slice::<Value>(&body) {
-        Ok(request) => handle_request(&state.client, request).await,
-        Err(error) => Some(parse_error(&error.to_string())),
+    if let Some(version_header) = headers.get("mcp-protocol-version") {
+        let Ok(version) = version_header.to_str() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                "invalid MCP-Protocol-Version header",
+            )
+                .into_response();
+        };
+        if !SUPPORTED_VERSIONS.contains(&version.trim()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("unsupported MCP protocol version: {version}"),
+            )
+                .into_response();
+        }
+    }
+    let request = match serde_json::from_slice::<Value>(&body) {
+        Ok(request) => request,
+        Err(error) => return axum::Json(parse_error(&error.to_string())).into_response(),
     };
-    match response {
+    if request.is_array() {
+        return axum::Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: JSON-RPC batches are not supported"
+            }
+        }))
+        .into_response();
+    }
+    match handle_request(&state.client, request).await {
         Some(response) => axum::Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
 #[cfg(feature = "native")]
-pub fn http_router(client: Arc<Client>, api_key: Option<String>, allow_any_origin: bool) -> Router {
+pub fn http_router(
+    client: Arc<Client>,
+    api_key: Option<String>,
+    _allow_any_origin: bool,
+) -> Router {
+    http_router_with_origins(client, api_key, Vec::new())
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn http_router_with_origins(
+    client: Arc<Client>,
+    api_key: Option<String>,
+    allowed_origins: Vec<ParsedOrigin>,
+) -> Router {
     let state = HttpState {
         client,
         api_key: api_key.map(Arc::new),
-        allow_any_origin,
+        allowed_origins: Arc::new(allowed_origins),
     };
     let protected = Router::new()
         .route(
@@ -252,7 +490,7 @@ pub fn http_router(client: Arc<Client>, api_key: Option<String>, allow_any_origi
             |State(state): State<HttpState>,
              request: axum::extract::Request,
              next: axum::middleware::Next| async move {
-                if !state.allow_any_origin && !valid_origin(request.headers()) {
+                if !valid_origin_with_allowed(request.headers(), &state.allowed_origins) {
                     let mut resp = StatusCode::FORBIDDEN.into_response();
                     resp.headers_mut()
                         .insert("cache-control", HeaderValue::from_static("no-store"));
@@ -279,28 +517,76 @@ pub fn http_router(client: Arc<Client>, api_key: Option<String>, allow_any_origi
 }
 
 #[cfg(feature = "native")]
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                let _ = signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(feature = "native")]
 pub async fn serve_http(
     client: Client,
     host: &str,
     port: u16,
     api_key: Option<String>,
 ) -> Result<()> {
+    serve_http_with_options(
+        client,
+        host,
+        port,
+        HttpOptions {
+            api_key,
+            ..HttpOptions::default()
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "native")]
+pub async fn serve_http_with_options(
+    client: Client,
+    host: &str,
+    port: u16,
+    options: HttpOptions,
+) -> Result<()> {
     let addr: std::net::IpAddr = host
         .parse()
         .with_context(|| format!("invalid bind host IP address: {host:?}"))?;
-    let allow_any_origin = !addr.is_loopback()
-        || std::env::var("HKBUS_MCP_ALLOW_ANY_ORIGIN")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+    if !addr.is_loopback() && options.api_key.is_none() && !options.allow_unauthenticated {
+        bail!(
+            "refusing to expose the MCP server on {addr} without --api-key (or MCP_API_KEY); pass --allow-unauthenticated or set MCP_ALLOW_UNAUTHENTICATED=1 to override"
+        );
+    }
+    let allowed_origins: Vec<ParsedOrigin> = options
+        .allowed_origins
+        .iter()
+        .filter_map(|raw| parse_origin(raw))
+        .collect();
     let listener = tokio::net::TcpListener::bind((addr, port))
         .await
         .with_context(|| format!("cannot bind HTTP listener on {addr}:{port}"))?;
+    let local = listener.local_addr()?;
+    eprintln!("hkbus MCP server listening on http://{local}/mcp");
     axum::serve(
         listener,
-        http_router(Arc::new(client), api_key, allow_any_origin),
+        http_router_with_origins(Arc::new(client), options.api_key, allowed_origins),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .context("HTTP server failed")
 }
@@ -310,10 +596,23 @@ fn result(id: Value, result: Value) -> Value {
 }
 
 fn tools() -> Value {
+    let live_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    });
+    let offline_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     json!([
         {
             "name": "bus_routes",
             "description": "Search Hong Kong bus routes across KMB/LWB, Citybus, green minibus, NLB and MTR Bus. Returns route number, direction, origin and destination.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -328,6 +627,7 @@ fn tools() -> Value {
         {
             "name": "bus_stops",
             "description": "List the ordered stops and stop ids for a Hong Kong bus route.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -341,6 +641,7 @@ fn tools() -> Value {
         {
             "name": "bus_eta",
             "description": "Live next-arrival predictions for a Hong Kong bus route at a stop, with minutes until arrival.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -355,6 +656,7 @@ fn tools() -> Value {
         {
             "name": "private_bus_eta",
             "description": "Live Park Island (PITCL) next-arrival predictions for NR330, NR332, NR334 and NR338, from the operator's public ETA backend. Discovery Bay has no public live feed.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -367,6 +669,7 @@ fn tools() -> Value {
         {
             "name": "private_bus_routes",
             "description": "Reference routes for private estate coaches without a live feed: Discovery Bay (DBTSL) and Park Island (PITCL).",
+            "annotations": offline_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {"query": {"type": "string"}}
@@ -375,6 +678,7 @@ fn tools() -> Value {
         {
             "name": "red_minibus_routes",
             "description": "Red minibus routes published by 16seats.net, with district, service description and published route detail. Red minibuses remain non-scheduled with no live ETA.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -386,6 +690,7 @@ fn tools() -> Value {
         {
             "name": "red_minibus_route",
             "description": "Published timetable notes, fares and major boarding points for one red minibus route from 16seats.net. Fares and routeing remain at the driver's discretion.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -397,11 +702,13 @@ fn tools() -> Value {
         {
             "name": "red_minibus_info",
             "description": "Reference notes and operating caveats for red minibuses.",
+            "annotations": offline_annotations,
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "bus_stops_near",
             "description": "Stops within a radius of a WGS84 coordinate. KMB works without a route because it publishes a bulk stop list; Citybus and NLB need a route. GMB and MTR Bus do not publish stop coordinates.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -418,6 +725,7 @@ fn tools() -> Value {
         {
             "name": "bus_journey",
             "description": "Plan a direct or one-transfer bus journey between two stop or place names. Searches KMB, Citybus and NLB published route-stop data; green minibus route discovery is not covered yet.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -728,5 +1036,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(x_api_key.status(), StatusCode::OK);
+
+        let mixed_case_bearer = http
+            .post(format!("http://{addr}/mcp"))
+            .header("authorization", "BEARER top-secret-key")
+            .json(&json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mixed_case_bearer.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn all_tools_have_complete_annotations() {
+        let listed = tools();
+        let list = listed.as_array().unwrap();
+        assert_eq!(list.len(), 10);
+        for tool in list {
+            let name = tool["name"].as_str().unwrap();
+            let ann = tool["annotations"].as_object().expect("tool annotations");
+            assert_eq!(ann.get("readOnlyHint").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(true)
+            );
+            let expected_open_world = !matches!(name, "private_bus_routes" | "red_minibus_info");
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(expected_open_world)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_version_negotiation_and_notifications() {
+        let client = Client::new().unwrap();
+        let v1 = handle_request(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v1["result"]["protocolVersion"], "2024-11-05");
+
+        let v2 = handle_request(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {"protocolVersion": "1999-01-01"}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2["result"]["protocolVersion"], PROTOCOL_VERSION);
+
+        assert!(
+            handle_request(
+                &client,
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled"})
+            )
+            .await
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_validates_protocol_version_batch_and_explicit_origins() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = Arc::new(Client::new().unwrap());
+        let allowed = vec![parse_origin("https://app.example.com:8443").unwrap()];
+        let app = http_router_with_origins(client, None, allowed);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let bad_ver = http
+            .post(format!("http://{addr}/mcp"))
+            .header("mcp-protocol-version", "1999-01-01")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+
+        let batch = http
+            .post(format!("http://{addr}/mcp"))
+            .json(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch.status(), StatusCode::OK);
+        let batch_json: Value = batch.json().await.unwrap();
+        assert_eq!(batch_json["error"]["code"], -32600);
+
+        let allowed_origin = http
+            .post(format!("http://{addr}/mcp"))
+            .header("origin", "https://app.example.com:8443")
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed_origin.status(), StatusCode::OK);
+
+        let foreign_origin = http
+            .post(format!("http://{addr}/mcp"))
+            .header("origin", "https://evil.example.com")
+            .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn bounded_line_enforces_limit_and_recovers() {
+        let mut reader = tokio::io::BufReader::new(&b"short\n0123456789abcdef\nnext\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Line("short".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Line("next".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_refuses_without_auth() {
+        let client = Client::new().unwrap();
+        let err = serve_http_with_options(client, "0.0.0.0", 0, HttpOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing to expose"));
     }
 }
