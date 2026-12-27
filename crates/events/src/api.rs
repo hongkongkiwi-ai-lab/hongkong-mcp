@@ -154,6 +154,7 @@ impl Client {
                 " (+https://github.com/hongkong-ai-labs/hongkong-events-skill)"
             ))
             .cookie_store(true)
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(40));
         let builder = crate::proxy::apply_proxy(builder).map_err(anyhow::Error::msg)?;
         let reqwest = builder.build()?;
@@ -173,7 +174,7 @@ impl Client {
         if let Some((at, body)) = self
             .cache
             .lock()
-            .expect("events cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(url)
             .cloned()
             && (now - at)
@@ -185,7 +186,7 @@ impl Client {
         let body = self.http.get_text(url).await?;
         self.cache
             .lock()
-            .expect("events cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(url.to_string(), (Utc::now(), body.clone()));
         Ok(body)
     }
@@ -564,5 +565,24 @@ mod tests {
         );
         assert_eq!(non_empty("   "), None);
         assert_eq!(non_empty(""), None);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn recovers_from_poisoned_cache_mutex() {
+        let client = Arc::new(Client::new().unwrap());
+        let poison = client.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = poison.cache.lock().unwrap();
+            guard.insert(
+                "http://127.0.0.1:1/unused".into(),
+                (Utc::now(), "cached-events".into()),
+            );
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(client.cache.is_poisoned());
+        let body = client.get_text("http://127.0.0.1:1/unused").await.unwrap();
+        assert_eq!(body, "cached-events");
     }
 }
