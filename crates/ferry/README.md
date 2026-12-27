@@ -1,16 +1,26 @@
-# hkferry
+![Hong Kong  /  Transport · Ferry departures](.github/readme.svg)
 
-Hong Kong ferry routes, live ETAs and timetables as a Rust CLI and MCP server.
+# Hong Kong Ferries
 
-Covers Hong Kong & Kowloon Ferry (HKKF) and Sun Ferry via their public,
-keyless open data.
+**Compare the Central–Cheung Chau timetable with the latest Sun Ferry arrival estimates.**
+
+`hkferry` · Rust CLI and MCP server · [Install](#install) · [Routes](#routes) · [MCP](#mcp) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkferry timetable sunferry CECC
+hkferry eta sunferry CECC --json
+```
+
+`CECC` is the route code. Keep scheduled sailings separate from live estimates when planning a connection.
+
+`hkferry` reads public data from Hong Kong & Kowloon Ferry (HKKF) and Sun Ferry without an API key.
 
 ## Install
 
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-ferry-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-ferry-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -18,17 +28,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-ferry-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-ferry-skill/main/scripts/install.sh | HKFERRY_REPO=hongkongkiwi-ai-lab/hongkong-ferry-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-ferry-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-ferry-skill
 cd hongkong-ferry-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-ferry-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-ferry-skill --locked
 # or: cargo build --release --locked   # target/release/hkferry
 ```
 
