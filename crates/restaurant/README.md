@@ -97,6 +97,33 @@ They can change or rate-limit without notice and remain subject to their terms.
 Foodpanda keyword filtering is client-side over the nearby list. FEHD licences
 do not include hygiene grades, menus or opening hours.
 
+## Proxy configuration
+
+All outbound HTTP requests support HTTP, HTTPS, and SOCKS (`http://`, `https://`,
+`socks5://`, `socks5h://`, `socks4://`, `socks4a://`, with optional
+`user:pass@host:port` credentials).
+
+Precedence (highest to lowest):
+
+1. Global CLI flags `--proxy <URL>` and `--no-proxy <LIST>` — override all
+   proxy environment variables.
+2. `MCP_PROXY` — routes all schemes.
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+   `SOCKS_PROXY`, and `NO_PROXY` (uppercase checked before lowercase).
+
+Optional TLS flag: set `MCP_PROXY_INSECURE=1` (or `true`/`yes`) for corporate
+TLS-intercepting proxies with self-signed certificates.
+
+When both a CLI flag (`--proxy` or `--no-proxy`) and a corresponding proxy
+environment variable are set, a warning listing the overridden variable names is
+printed to `stderr` (never `stdout`, so MCP stdio JSON-RPC framing stays intact)
+with any embedded proxy credentials redacted as `***`.
+
+```bash
+hkrestaurant --proxy socks5h://127.0.0.1:1080 --no-proxy localhost,127.0.0.1 openrice sushi
+MCP_PROXY=http://127.0.0.1:8080 hkrestaurant licences --district "Yau Tsim"
+```
+
 ## Run modes and deployment
 
 | Mode | Start with | Use for |
@@ -104,17 +131,12 @@ do not include hygiene grades, menus or opening hours.
 | CLI | `hkrestaurant <command>` | Interactive use and shell scripts |
 | JSON | `<command>` with `--json` | `jq`, automation, other programs |
 | MCP stdio | `hkrestaurant mcp` | Desktop and CLI MCP clients |
-| Container | `docker run --rm -i hkrestaurant mcp` | No local Rust toolchain |
+| MCP Streamable HTTP | `hkrestaurant serve` | Networked / containerized MCP clients |
+| Container | `docker run --rm -p 8787:8787 hkrestaurant serve` | No local Rust toolchain |
 
-### MCP and authentication
+### MCP stdio
 
-This server is **stdio-only**: the client launches the process and speaks MCP
-over stdin/stdout. There is no listening port, so there is no network
-authentication layer and no API-key setting. Optional API keys in this project
-family apply only to servers that expose an HTTP transport. Keep the process
-local and let the MCP client manage it.
-
-Typical client entry:
+The client launches the process and speaks MCP over stdin/stdout:
 
 ```json
 {
@@ -129,13 +151,34 @@ Typical client entry:
 
 If the client does not inherit `PATH`, use the absolute installed path.
 
-### Docker and Apple container
+### MCP Streamable HTTP
+
+Serve MCP over HTTP on `/mcp` with a `/health` readiness endpoint:
+
+```bash
+hkrestaurant serve --host 127.0.0.1 --port 8787
+hkrestaurant serve --host 0.0.0.0 --port 8787 --api-key "$MCP_API_KEY"
+```
+
+Environment variables:
+
+- `HKRESTAURANT_HOST` (default `127.0.0.1`, set to `0.0.0.0` in the container image)
+- `HKRESTAURANT_PORT` (default `8787`)
+- `MCP_API_KEY` — optional key enforced on `/mcp` via `Authorization: Bearer <key>` or `X-API-Key: <key>` (`/health` stays unauthenticated)
+- `HKRESTAURANT_ALLOW_ANY_ORIGIN` — set to `1`/`true` to relax loopback `Origin` DNS-rebinding checks when proxied locally (automatically enabled when bound to a non-loopback address)
+
+### Docker and Apple Container
+
+The multi-arch OCI `Dockerfile` builds for both `linux/amd64` and `linux/arm64`
+and works with Docker and Apple's `container` runtime:
 
 ```bash
 docker build -t hkrestaurant .
 docker run --rm hkrestaurant --help
-docker run --rm -i hkrestaurant mcp          # stdio MCP
-docker compose run --rm stdio             # same, through Compose
+docker run --rm -i hkrestaurant mcp                                   # stdio MCP
+docker run --rm -p 8787:8787 hkrestaurant serve                       # HTTP MCP on :8787
+docker run --rm -p 8787:8787 -e MCP_API_KEY=secret hkrestaurant serve # HTTP MCP with auth
+docker compose up http                                                # same, through Compose
 ```
 
 Apple's `container` runtime uses the same OCI image:
@@ -144,17 +187,12 @@ Apple's `container` runtime uses the same OCI image:
 container build -t hkrestaurant .
 container run --rm hkrestaurant --help
 container run --rm -i hkrestaurant mcp
+container run --rm -p 8787:8787 hkrestaurant serve
 ```
 
 The runtime image contains the release binary and CA certificates, runs as a
-non-root user, and defaults to `--help` so a bare `docker run` is harmless.
-
-### Cloudflare and WASM
-
-There is no Worker or WASM deployment. The binary talks directly to upstream
-HTTP APIs over TLS and uses a Tokio runtime; packaging it as a stdio server is
-the supported integration. A Worker would need a separate HTTP/JavaScript
-adapter and is out of scope for this repo.
+non-root user, exposes port `8787`, and defaults to `--help` so a bare
+`docker run` is harmless.
 
 ### Releases
 

@@ -14,6 +14,10 @@ RUN apt-get update \
 
 COPY --from=build /src/target/release/hkrestaurant /usr/local/bin/hkrestaurant
 
+ENV HKRESTAURANT_HOST=0.0.0.0
+ENV HKRESTAURANT_PORT=8787
+
 USER app
+EXPOSE 8787
 ENTRYPOINT ["hkrestaurant"]
 CMD ["--help"]

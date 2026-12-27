@@ -135,10 +135,11 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(BROWSER_AGENT)
-            .timeout(Duration::from_secs(45))
-            .build()?;
+            .timeout(Duration::from_secs(45));
+        let builder = crate::proxy::apply_proxy(builder).map_err(anyhow::Error::msg)?;
+        let http = builder.build()?;
         Ok(Self {
             http,
             cache: Mutex::new(HashMap::new()),

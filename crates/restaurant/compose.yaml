@@ -6,6 +6,16 @@ services:
     entrypoint: ["hkrestaurant"]
     command: ["mcp"]
 
+  http:
+    build: .
+    image: hkrestaurant:local
+    ports:
+      - "8787:8787"
+    environment:
+      HKRESTAURANT_HOST: "0.0.0.0"
+      HKRESTAURANT_PORT: "8787"
+    command: ["serve"]
+
   cli:
     profiles: ["cli"]
     build: .
