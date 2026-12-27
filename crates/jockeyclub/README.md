@@ -136,20 +136,48 @@ For clients that cannot launch a local process, serve the same tools over
 streamable HTTP:
 
 ```bash
-hkjc mcp --http                       # http://127.0.0.1:8765/mcp
-hkjc mcp --http 0.0.0.0:8765 --token "$HKJC_MCP_TOKEN"
+hkjc mcp --http                                            # http://127.0.0.1:8765/mcp
+hkjc mcp --host 0.0.0.0 --port 8765 --api-key "$MCP_API_KEY"
+hkjc mcp --http 0.0.0.0:8765 --token "$HKJC_MCP_TOKEN"     # legacy alias
+hkjc-mcp --host 0.0.0.0 --port 8765 --api-key "$MCP_API_KEY"
 ```
 
 `POST /mcp` takes one JSON-RPC request and returns one JSON response;
-notifications return `202 Accepted`. `GET` is not supported because this server
-has no server-initiated stream. The endpoint is stateless: there is no session
-id to carry between requests.
+notifications return `202 Accepted`. `GET /health` returns a JSON health status
+for container probes and load balancers. `GET /mcp` is not supported because
+this server has no server-initiated stream. The endpoint is stateless: there is
+no session id to carry between requests.
 
 Binding a non-loopback address requires a bearer token, which can be supplied
-with `--token` or `HKJC_MCP_TOKEN`. Requests must send
-`Authorization: Bearer <token>`. The server also rejects browser `Origin`
-headers that are not localhost. Keep the listener behind a trusted network or
-reverse proxy; the token is the only authentication layer.
+with `--api-key` (or `--token`), `MCP_API_KEY`, or `HKJC_MCP_TOKEN`. Requests
+must send `Authorization: Bearer <key>`. The server also rejects browser
+`Origin` headers that are not localhost. Keep the listener behind a trusted
+network or reverse proxy; the bearer token is the only authentication layer.
+
+## Proxy support
+
+All outbound HTTP requests (HKJC API/scraping and `watch` webhooks/Telegram)
+support HTTP, HTTPS, and SOCKS proxies (`http://`, `https://`, `socks5://`,
+`socks5h://`, `socks4://`, `socks4a://`, with optional `user:pass@host:port`).
+
+Precedence (highest to lowest):
+
+1. Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (available on both
+   `hkjc` and `hkjc-mcp`)
+2. `MCP_PROXY` (routes all schemes)
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+   `SOCKS_PROXY`, and `NO_PROXY` (case-insensitive; uppercase checked first)
+
+If both `--proxy` and any proxy environment variable are set — or both
+`--no-proxy` and `NO_PROXY`/`no_proxy` are set — the CLI flag wins and a
+redacted warning (never printing credentials) is written to `stderr` (never
+`stdout`, so MCP stdio JSON-RPC framing is preserved).
+
+```bash
+hkjc --proxy socks5h://127.0.0.1:1080 meetings
+hkjc --proxy http://user:pass@proxy.example:8080 --no-proxy localhost,127.0.0.1 mcp
+MCP_PROXY=socks5h://127.0.0.1:1080 hkjc-mcp --host 0.0.0.0 --port 8765 --api-key "$MCP_API_KEY"
+```
 
 ## Data
 
@@ -212,22 +240,25 @@ If the client does not inherit `PATH`, use the absolute installed path.
 ```bash
 docker build -t hkjc .
 docker run --rm hkjc --help
-docker run --rm -i hkjc mcp          # stdio MCP
-docker run --rm -p 8765:8765 -e HKJC_MCP_TOKEN="$TOKEN" \
-  hkjc mcp --http 0.0.0.0:8765       # remote MCP
-docker compose run --rm stdio             # same, through Compose
+docker run --rm -i hkjc mcp                                # stdio MCP
+docker run --rm -p 8765:8765 -e MCP_API_KEY="$MCP_API_KEY" \
+  hkjc mcp --host 0.0.0.0 --port 8765                      # streamable HTTP MCP
+docker compose run --rm stdio                              # same, through Compose
 ```
 
-Apple's `container` runtime uses the same OCI image:
+Apple's `container` runtime uses the same multi-arch OCI image:
 
 ```bash
 container build -t hkjc .
 container run --rm hkjc --help
 container run --rm -i hkjc mcp
+container run --rm -p 8765:8765 -e MCP_API_KEY="$MCP_API_KEY" \
+  hkjc mcp --host 0.0.0.0 --port 8765
 ```
 
-The runtime image contains the release binary and CA certificates, runs as a
-non-root user, and defaults to `--help` so a bare `docker run` is harmless.
+The runtime image contains both `hkjc` and `hkjc-mcp` release binaries plus CA
+certificates, runs as a non-root user, exposes port `8765`, and defaults to
+`--help` so a bare `docker run` is harmless.
 
 ### Cloudflare and WASM
 

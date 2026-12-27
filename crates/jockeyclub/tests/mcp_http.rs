@@ -153,6 +153,63 @@ fn http_transport_serves_mcp_and_requires_its_token() {
     assert_eq!(notification.status, 202);
     assert!(notification.body.is_empty());
 
+    let health = server.request("GET", "/health", "", None);
+    assert_eq!(health.status, 200);
+    let health = health.json();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["service"], "hongkong-jockeyclub-skill");
+
     let get = server.request("GET", "/mcp", "", Some("test-secret"));
     assert_eq!(get.status, 405);
+}
+
+#[test]
+fn standalone_mcp_http_supports_host_port_and_api_key() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hkjc-mcp"))
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--api-key",
+            "api-key-123",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn standalone HTTP MCP server");
+    let stderr = child.stderr.take().expect("server stderr");
+    let mut line = String::new();
+    BufReader::new(stderr)
+        .read_line(&mut line)
+        .expect("read server address");
+    let address = line
+        .trim()
+        .strip_prefix("hkjc MCP server listening on http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap_or_else(|| panic!("unexpected server line: {line:?}"))
+        .to_string();
+    let server = Server { child, address };
+
+    let health = server.request("GET", "/health", "", None);
+    assert_eq!(health.status, 200);
+    assert_eq!(health.json()["status"], "ok");
+
+    let unauthorized = server.request(
+        "POST",
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+        None,
+    );
+    assert_eq!(unauthorized.status, 401);
+
+    let ok = server.request(
+        "POST",
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+        Some("api-key-123"),
+    );
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json()["id"], 1);
 }

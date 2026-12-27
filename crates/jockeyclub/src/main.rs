@@ -33,6 +33,15 @@ struct Cli {
     #[arg(long, global = true, default_value = "en", value_name = "LANG")]
     lang: Language,
 
+    /// Upstream proxy URL (http://, https://, socks5://, socks5h://, socks4://, socks4a://).
+    /// Overrides MCP_PROXY, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, SOCKS_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated hosts/CIDRs to bypass the proxy. Overrides NO_PROXY / no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -276,7 +285,7 @@ enum Command {
     Man,
     /// Check HKJC endpoint health and latency
     Doctor,
-    /// Run the MCP server over stdio, or HTTP with --http
+    /// Run the MCP server over stdio, or HTTP with --http / --host / --port
     Mcp {
         /// Serve streamable HTTP at this address instead of stdio
         #[arg(
@@ -286,9 +295,15 @@ enum Command {
             default_missing_value = "127.0.0.1:8765"
         )]
         http: Option<String>,
-        /// Bearer token required by the HTTP transport
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
+        /// Host to bind when serving over HTTP (implies HTTP mode)
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// Port to bind when serving over HTTP (implies HTTP mode)
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        /// Bearer token / API key required by the HTTP transport (also MCP_API_KEY / HKJC_MCP_TOKEN)
+        #[arg(long = "api-key", alias = "token", value_name = "KEY")]
+        api_key: Option<String>,
     },
 }
 
@@ -346,16 +361,33 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    hkjc::proxy::set_cli_overrides(cli.proxy.clone(), cli.no_proxy.clone());
     let client = Client::new()?;
 
-    if let Command::Mcp { http, token } = &cli.command {
-        return match http {
+    if let Command::Mcp {
+        http,
+        host,
+        port,
+        api_key,
+    } = &cli.command
+    {
+        let address = if host.is_some() || port.is_some() {
+            Some(format!(
+                "{}:{}",
+                host.as_deref().unwrap_or("127.0.0.1"),
+                port.unwrap_or(8765)
+            ))
+        } else {
+            http.clone()
+        };
+        return match address {
             Some(address) => {
-                let token = token
+                let token = api_key
                     .clone()
+                    .or_else(|| std::env::var("MCP_API_KEY").ok())
                     .or_else(|| std::env::var("HKJC_MCP_TOKEN").ok())
                     .filter(|value| !value.is_empty());
-                hkjc::mcp::serve_http(client, address, token).await
+                hkjc::mcp::serve_http(client, &address, token).await
             }
             None => hkjc::mcp::serve(client).await,
         };

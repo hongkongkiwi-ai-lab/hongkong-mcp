@@ -91,13 +91,15 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(concat!(
                 "hongkong-jockeyclub-skill/",
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-jockeyclub-skill)"
             ))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(45));
+        let http = crate::proxy::apply_proxy(builder)
+            .map_err(|e| anyhow::anyhow!(e))?
             .build()?;
         Ok(Self {
             http,

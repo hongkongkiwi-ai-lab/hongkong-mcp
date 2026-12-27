@@ -6,6 +6,7 @@ pub mod history;
 pub mod lang;
 pub mod mcp;
 pub mod model;
+pub mod proxy;
 pub mod queries;
 pub mod render;
 pub mod watch;

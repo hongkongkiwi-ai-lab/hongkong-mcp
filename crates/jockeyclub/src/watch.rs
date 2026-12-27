@@ -39,7 +39,9 @@ fn change_line(changes: &[String], language: Language) -> String {
 
 async fn notify(options: &WatchOptions, text: &str) -> Result<()> {
     if let Some(url) = &options.webhook {
-        let client = reqwest::Client::new();
+        let client = crate::proxy::apply_proxy(reqwest::Client::builder())
+            .map_err(|e| anyhow::anyhow!(e))?
+            .build()?;
         client
             .post(url)
             .json(&serde_json::json!({ "text": text, "source": "hkjc" }))
@@ -54,7 +56,9 @@ async fn notify(options: &WatchOptions, text: &str) -> Result<()> {
             .rsplit_once(':')
             .ok_or_else(|| anyhow::anyhow!("--telegram must be BOT_TOKEN:CHAT_ID"))?;
         let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-        let client = reqwest::Client::new();
+        let client = crate::proxy::apply_proxy(reqwest::Client::builder())
+            .map_err(|e| anyhow::anyhow!(e))?
+            .build()?;
         client
             .post(&url)
             .json(&serde_json::json!({

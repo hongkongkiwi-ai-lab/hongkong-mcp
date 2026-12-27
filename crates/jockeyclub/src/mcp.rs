@@ -68,7 +68,9 @@ pub async fn serve_http(client: Client, address: &str, token: Option<String>) ->
         .with_context(|| format!("binding MCP HTTP server to {address}"))?;
     let local = listener.local_addr()?;
     if !local.ip().is_loopback() && token.is_none() {
-        bail!("refusing to expose the MCP server on {local} without --token (or HKJC_MCP_TOKEN)");
+        bail!(
+            "refusing to expose the MCP server on {local} without --api-key/--token (or MCP_API_KEY / HKJC_MCP_TOKEN)"
+        );
     }
     eprintln!("hkjc MCP server listening on http://{local}/mcp");
     let client = Arc::new(client);
@@ -149,7 +151,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
 
     if request.method == "OPTIONS" {
         let mut headers = cors.clone();
-        headers.push(("Access-Control-Allow-Methods", "POST, OPTIONS"));
+        headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
         respond(
             &mut stream,
             204,
@@ -159,6 +161,15 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             &headers,
         )
         .await?;
+        return Ok(());
+    }
+    if request.method == "GET" && request.path == "/health" {
+        let body = serde_json::to_vec(&json!({
+            "status": "ok",
+            "service": "hongkong-jockeyclub-skill",
+            "version": env!("CARGO_PKG_VERSION"),
+        }))?;
+        respond(&mut stream, 200, "OK", "application/json", &body, &cors).await?;
         return Ok(());
     }
     if request.method != "POST" {
