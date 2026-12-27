@@ -6,6 +6,16 @@ services:
     entrypoint: ["hkevents"]
     command: ["mcp"]
 
+  http:
+    build: .
+    image: hkevents:local
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8787"
+    command: ["serve"]
+
   cli:
     profiles: ["cli"]
     build: .

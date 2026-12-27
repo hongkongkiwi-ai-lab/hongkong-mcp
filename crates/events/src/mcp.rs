@@ -36,7 +36,7 @@ pub async fn serve(client: Client) -> Result<()> {
     Ok(())
 }
 
-async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
+pub(crate) async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
@@ -224,7 +224,7 @@ fn success(id: Option<Value>, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
+pub(crate) fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,

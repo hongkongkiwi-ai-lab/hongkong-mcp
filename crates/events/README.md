@@ -99,17 +99,12 @@ in Hong Kong. Dates, prices and line-ups can change; check URBTIX or the venue.
 | CLI | `hkevents <command>` | Interactive use and shell scripts |
 | JSON | `<command>` with `--json` | `jq`, automation, other programs |
 | MCP stdio | `hkevents mcp` | Desktop and CLI MCP clients |
-| Container | `docker run --rm -i hkevents mcp` | No local Rust toolchain |
+| MCP Streamable HTTP | `hkevents serve --host 127.0.0.1 --port 8787` | Local or container HTTP MCP clients (`/mcp`, `/health`) |
+| Container (Docker / Apple Container) | `docker run --rm -p 8787:8787 hkevents serve` | No local Rust toolchain |
 
-### MCP and authentication
+### MCP stdio
 
-This server is **stdio-only**: the client launches the process and speaks MCP
-over stdin/stdout. There is no listening port, so there is no network
-authentication layer and no API-key setting. Optional API keys in this project
-family apply only to servers that expose an HTTP transport. Keep the process
-local and let the MCP client manage it.
-
-Typical client entry:
+The client launches the process and speaks MCP over stdin/stdout:
 
 ```json
 {
@@ -124,13 +119,61 @@ Typical client entry:
 
 If the client does not inherit `PATH`, use the absolute installed path.
 
-### Docker and Apple container
+### MCP Streamable HTTP and authentication
+
+Run the Streamable HTTP server on `/mcp` with a liveness probe at `/health`:
 
 ```bash
+hkevents serve --host 127.0.0.1 --port 8787
+# Optional API key protection (checked via Authorization: Bearer <key> or X-API-Key: <key>)
+MCP_API_KEY=your-secret hkevents serve --host 127.0.0.1 --port 8787
+# Or via flag:
+hkevents serve --host 127.0.0.1 --port 8787 --api-key your-secret
+```
+
+- `GET /health` returns `200 OK` JSON (`{"status":"ok","service":"hongkong-events-skill","version":"..."}`) and is unauthenticated for container healthchecks.
+- `POST /mcp` serves JSON-RPC 2.0 MCP requests (returns `202 Accepted` for notifications).
+- DNS rebinding protection rejects non-loopback `Origin` headers with `403 Forbidden` unless `MCP_ALLOW_ANY_ORIGIN=1` (or `HKEVENTS_ALLOW_ANY_ORIGIN=1`) is set.
+- `MCP_HOST` (default `127.0.0.1`), `MCP_PORT` (default `8787`), and `MCP_API_KEY` (fallback `HKEVENTS_API_KEY`) configure defaults via environment variables.
+
+### Outbound proxy support
+
+All modes (CLI, MCP stdio, MCP Streamable HTTP, Docker, and Apple Container) share unified outbound proxy configuration for `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, and `socks4a://` URLs (including `user:pass@host:port` credentials).
+
+Precedence (highest to lowest):
+
+1. Global CLI flags: `--proxy <URL>` and `--no-proxy <LIST>`
+2. `MCP_PROXY` (routes all schemes)
+3. Standard environment variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY` (case-insensitive; uppercase checked before lowercase)
+
+```bash
+# CLI flag overrides all proxy env vars
+hkevents --proxy socks5h://127.0.0.1:1080 --no-proxy localhost,127.0.0.1 list
+hkevents --proxy http://user:pass@proxy.example:8080 serve --host 127.0.0.1 --port 8787
+
+# Environment variables
+HTTPS_PROXY=http://127.0.0.1:8080 NO_PROXY=localhost hkevents mcp
+```
+
+When both `--proxy` and any proxy environment variable are set (or both `--no-proxy` and `NO_PROXY`/`no_proxy`), `hkevents` prints a warning to `stderr` (never `stdout`) listing the overridden variable names with any embedded credentials redacted as `***`. Set `MCP_PROXY_INSECURE=1` only if you need to trust a self-signed TLS-intercepting proxy.
+
+### Docker and Apple Container
+
+The `Dockerfile` produces a multi-arch OCI image (`linux/amd64`, `linux/arm64`) with the release binary and CA certificates, runs as a non-root user, exposes port `8787` (`MCP_HOST=0.0.0.0`, `MCP_PORT=8787`), and defaults to `--help`.
+
+```bash
+# Build with Docker (single-arch or multi-arch)
 docker build -t hkevents .
+docker buildx build --platform linux/amd64,linux/arm64 -t hkevents .
+
+# Run CLI, stdio MCP, or Streamable HTTP
 docker run --rm hkevents --help
-docker run --rm -i hkevents mcp          # stdio MCP
-docker compose run --rm stdio             # same, through Compose
+docker run --rm -i hkevents mcp
+docker run --rm -p 127.0.0.1:8787:8787 -e MCP_API_KEY=your-secret hkevents serve
+
+# Docker Compose
+docker compose run --rm stdio
+docker compose up http
 ```
 
 Apple's `container` runtime uses the same OCI image:
@@ -139,17 +182,12 @@ Apple's `container` runtime uses the same OCI image:
 container build -t hkevents .
 container run --rm hkevents --help
 container run --rm -i hkevents mcp
+container run --rm -p 127.0.0.1:8787:8787 -e MCP_API_KEY=your-secret hkevents serve
 ```
-
-The runtime image contains the release binary and CA certificates, runs as a
-non-root user, and defaults to `--help` so a bare `docker run` is harmless.
 
 ### Cloudflare and WASM
 
-There is no Worker or WASM deployment. The binary talks directly to upstream
-HTTP APIs over TLS and uses a Tokio runtime; packaging it as a stdio server is
-the supported integration. A Worker would need a separate HTTP/JavaScript
-adapter and is out of scope for this repo.
+There is no Cloudflare Containers, Worker, or WASM deployment. Use the native binary, Docker, or Apple Container.
 
 ### Releases
 

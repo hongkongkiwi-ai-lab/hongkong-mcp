@@ -14,6 +14,8 @@ RUN apt-get update \
 
 COPY --from=build /src/target/release/hkevents /usr/local/bin/hkevents
 
+ENV MCP_HOST=0.0.0.0 MCP_PORT=8787
 USER app
+EXPOSE 8787
 ENTRYPOINT ["hkevents"]
 CMD ["--help"]

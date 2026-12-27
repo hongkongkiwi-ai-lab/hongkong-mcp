@@ -1,16 +1,19 @@
 //! `hkevents` — LCSD cultural programmes CLI and MCP server.
 
 mod api;
+mod http;
 mod mcp;
+mod proxy;
 mod render;
+mod update;
+
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 
 use api::{Client, Filter};
-
-mod update;
 
 #[derive(Parser)]
 #[command(
@@ -23,6 +26,14 @@ struct Cli {
     /// Print machine-readable JSON
     #[arg(long, global = true)]
     json: bool,
+
+    /// Outbound proxy URL (http://, https://, socks5://, socks5h://, socks4://, socks4a://). Overrides MCP_PROXY/HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/SOCKS_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated host/domain bypass list. Overrides NO_PROXY/no_proxy.
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -74,6 +85,19 @@ enum Command {
     },
     /// Run the MCP server over stdio
     Mcp,
+    /// Run the MCP server over Streamable HTTP (/mcp and /health)
+    #[command(alias = "http")]
+    Serve {
+        /// Listen host (use 0.0.0.0 inside Docker / Apple Container)
+        #[arg(long, env = "MCP_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Listen port
+        #[arg(long, env = "MCP_PORT", default_value_t = 8787)]
+        port: u16,
+        /// Optional Bearer / X-API-Key required on /mcp
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
+    },
 }
 
 fn parse_date(value: &str) -> Result<NaiveDate> {
@@ -84,13 +108,22 @@ fn parse_date(value: &str) -> Result<NaiveDate> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     let client = Client::new()?;
 
-    if let Command::Mcp = cli.command {
-        return mcp::serve(client).await;
-    }
-
     match cli.command {
+        Command::Mcp => return mcp::serve(client).await,
+        Command::Serve {
+            host,
+            port,
+            api_key,
+        } => {
+            let api_key = api_key
+                .or_else(|| std::env::var("HKEVENTS_API_KEY").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return http::serve(Arc::new(client), &host, port, api_key).await;
+        }
         Command::List {
             from,
             days,
@@ -160,7 +193,6 @@ async fn main() -> Result<()> {
         Command::Update { check, force } => {
             update::run(check, force)?;
         }
-        Command::Mcp => unreachable!(),
     }
     Ok(())
 }
