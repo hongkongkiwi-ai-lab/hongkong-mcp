@@ -1,10 +1,17 @@
-# mawan
+![Hong Kong  /  Transport · Park Island](.github/readme.svg)
 
-**Ma Wan / Park Island transport in one binary — CLI and MCP server.**
+# Ma Wan and Park Island
 
-`mawan` pulls the live feeds behind the Park Island ETA app and Hong Kong's
-open bus data, pairs them with the operators' published timetables, ferries,
-fares and notices, and exposes everything over a CLI and MCP.
+**Check the next NR330 at Tsing Yi and see whether weather, traffic or operator notices affect the trip to Ma Wan.**
+
+`mawan` · Rust CLI and MCP server · [Install](#install) · [Bus routes](#bus-routes) · [MCP](#mcp-server) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+mawan eta NR330 -d 2 -s "Tsing Yi"
+mawan status
+```
+
+## Coverage
 
 - **Live bus ETA:** PITCL NR330, NR332, NR334, NR338; KMB 230R
 - **Bus timetables:** NR330, NR332, NR334, NR338, NR338S, NR331, NR331S, 230R
@@ -108,7 +115,7 @@ report.
 **Agent skill** — installs `SKILL.md` plus the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-pitcl-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-pitcl-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -116,17 +123,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-pitcl-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-pitcl-skill/main/scripts/install.sh | MAWAN_REPO=hongkongkiwi-ai-lab/hongkong-pitcl-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-pitcl-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-pitcl-skill
 cd hongkong-pitcl-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-pitcl-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-pitcl-skill --locked
 # or: cargo build --release --locked   # target/release/mawan
 ```
 
