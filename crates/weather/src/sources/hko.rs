@@ -4,11 +4,15 @@
 //! <https://www.hko.gov.hk/en/abouthko/opendata_intro.htm>. Responses are
 //! cached briefly so a single MCP session does not hammer HKO.
 
+#[cfg(feature = "native")]
 use std::collections::HashMap;
+#[cfg(feature = "native")]
 use std::sync::Mutex;
+#[cfg(feature = "native")]
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
 
@@ -350,15 +354,23 @@ pub fn warning_name(code: &str, subtype: Option<&str>) -> &'static str {
     }
 }
 
-/// Cached HKO client.
-pub struct Client {
-    http: reqwest::Client,
-    base: String,
-    ttl: Duration,
-    cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
+/// HTTP transport abstraction so native CLI/server and Cloudflare Workers share
+/// all HKO request and parsing logic.
+#[async_trait]
+pub trait HttpBackend: Send + Sync {
+    async fn get_text(&self, url: &str) -> Result<String>;
 }
 
-impl Client {
+/// Native `reqwest` HTTP backend with optional in-memory TTL caching.
+#[cfg(feature = "native")]
+pub struct ReqwestBackend {
+    http: reqwest::Client,
+    ttl: Duration,
+    cache: Mutex<HashMap<String, (Instant, String)>>,
+}
+
+#[cfg(feature = "native")]
+impl ReqwestBackend {
     pub fn new(ttl: Duration) -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(concat!(
@@ -372,42 +384,72 @@ impl Client {
             .build()?;
         Ok(Self {
             http,
-            base: BASE.to_string(),
             ttl,
             cache: Mutex::new(HashMap::new()),
         })
     }
+}
 
-    /// Fetch one HKO data type, using the in-memory TTL cache.
-    pub async fn fetch(&self, data_type: &str, lang: Lang) -> Result<serde_json::Value> {
-        let key = format!("{data_type}:{}", lang.code());
+#[cfg(feature = "native")]
+#[async_trait]
+impl HttpBackend for ReqwestBackend {
+    async fn get_text(&self, url: &str) -> Result<String> {
         if self.ttl > Duration::ZERO
-            && let Some((at, value)) = self
+            && let Some((at, body)) = self
                 .cache
                 .lock()
                 .expect("weather cache poisoned")
-                .get(&key)
+                .get(url)
                 .cloned()
             && at.elapsed() < self.ttl
         {
-            return Ok(value);
+            return Ok(body);
         }
         let response = self
             .http
-            .get(&self.base)
-            .query(&[("dataType", data_type), ("lang", lang.code())])
+            .get(url)
             .send()
             .await
-            .with_context(|| format!("requesting HKO {data_type}"))?;
+            .with_context(|| format!("requesting {url}"))?;
         let status = response.status();
+        let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            bail!("HKO {data_type} returned HTTP {status}: {body}");
+            bail!("HTTP {status}: {body}");
         }
-        let value: serde_json::Value = response
-            .json()
+        if self.ttl > Duration::ZERO {
+            self.cache
+                .lock()
+                .expect("weather cache poisoned")
+                .insert(url.to_string(), (Instant::now(), body.clone()));
+        }
+        Ok(body)
+    }
+}
+
+/// Generic HKO client backed by any [`HttpBackend`].
+pub struct WeatherClient<B: HttpBackend> {
+    http: B,
+    base: String,
+}
+
+impl<B: HttpBackend> WeatherClient<B> {
+    pub fn with_backend(http: B) -> Self {
+        Self {
+            http,
+            base: BASE.to_string(),
+        }
+    }
+
+    /// Fetch one HKO data type.
+    pub async fn fetch(&self, data_type: &str, lang: Lang) -> Result<serde_json::Value> {
+        let url = format!("{}?dataType={data_type}&lang={}", self.base, lang.code());
+        let body = self
+            .http
+            .get_text(&url)
             .await
-            .with_context(|| format!("decoding HKO {data_type}"))?;
+            .with_context(|| format!("requesting HKO {data_type}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&body).with_context(|| format!("decoding HKO {data_type}"))?;
         if value
             .get("error")
             .and_then(serde_json::Value::as_str)
@@ -417,12 +459,6 @@ impl Client {
                 "HKO {data_type} error: {}",
                 value.get("error").cloned().unwrap_or_default()
             );
-        }
-        if self.ttl > Duration::ZERO {
-            self.cache
-                .lock()
-                .expect("weather cache poisoned")
-                .insert(key, (Instant::now(), value.clone()));
         }
         Ok(value)
     }
@@ -445,6 +481,17 @@ impl Client {
     pub async fn warnings(&self, lang: Lang) -> Result<WarningReport> {
         let value = self.fetch("warninginfo", lang).await?;
         Ok(serde_json::from_value(value)?)
+    }
+}
+
+/// Cached native HKO client.
+#[cfg(feature = "native")]
+pub type Client = WeatherClient<ReqwestBackend>;
+
+#[cfg(feature = "native")]
+impl WeatherClient<ReqwestBackend> {
+    pub fn new(ttl: Duration) -> Result<Self> {
+        Ok(Self::with_backend(ReqwestBackend::new(ttl)?))
     }
 }
 

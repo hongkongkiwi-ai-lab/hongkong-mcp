@@ -1,10 +1,6 @@
 //! `hkweather` — Hong Kong Observatory weather data CLI and MCP server.
 
-mod api;
-mod mcp;
-mod proxy;
-mod render;
-mod sources;
+use hk_weather::{api, mcp, proxy, render};
 
 use std::time::Duration;
 

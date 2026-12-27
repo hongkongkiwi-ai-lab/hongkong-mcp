@@ -1,4 +1,6 @@
 /target
 dist/
+worker/build/
+worker/target/
 .env
 .DS_Store
