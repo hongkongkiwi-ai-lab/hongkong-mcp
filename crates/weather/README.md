@@ -1,10 +1,20 @@
-# hkweather
+![Hong Kong  /  Observatory · Local weather](.github/readme.svg)
 
-Hong Kong Observatory weather data as a Rust CLI and an MCP server.
+# Hong Kong Weather
 
-`hkweather` reads HKO's public, keyless open data and exposes current
-readings, district rainfall, UV, active warnings, the local forecast and the
-nine-day forecast as tables, JSON, or MCP tools.
+**Check the rain and temperature near home, then see which Observatory warnings are active across Hong Kong.**
+
+`hkweather` · Rust CLI and MCP server · [Install](#install) · [Forecasts](#cli) · [MCP](#mcp) · [Agent skill](SKILL.md) · [Hong Kong index](https://github.com/hongkongkiwi-ai-lab/awesome-hongkong)
+
+```sh
+hkweather current --place "Sha Tin"
+hkweather rain
+hkweather warnings
+```
+
+Use `current` for station readings and `rain` for the district breakdown.
+
+`hkweather` reads public data from the Hong Kong Observatory. It supports local and nine-day forecasts, UV readings and JSON output.
 
 It is an independent, unofficial project, not affiliated with the Hong Kong
 Observatory.
@@ -14,7 +24,7 @@ Observatory.
 **Agent skill** — installs `SKILL.md` and the binary bootstrap script:
 
 ```bash
-npx skills add hongkong-ai-labs/hongkong-weather-skill
+npx skills add hongkongkiwi-ai-lab/hongkong-weather-skill
 npx skills update        # refresh the installed skill later
 ```
 
@@ -22,17 +32,17 @@ npx skills update        # refresh the installed skill later
 aarch64, static musl), checksum-verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hongkong-ai-labs/hongkong-weather-skill/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/hongkong-weather-skill/main/scripts/install.sh | HKWEATHER_REPO=hongkongkiwi-ai-lab/hongkong-weather-skill sh
 ```
 
 **From source** — Rust 1.89 or newer:
 
 ```bash
-git clone https://github.com/hongkong-ai-labs/hongkong-weather-skill
+git clone https://github.com/hongkongkiwi-ai-lab/hongkong-weather-skill
 cd hongkong-weather-skill
 cargo install --path . --locked
 # or directly from GitHub:
-cargo install --git https://github.com/hongkong-ai-labs/hongkong-weather-skill --locked
+cargo install --git https://github.com/hongkongkiwi-ai-lab/hongkong-weather-skill --locked
 # or: cargo build --release --locked   # target/release/hkweather
 ```
 
