@@ -97,6 +97,7 @@ impl ReqwestBackend {
     pub fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .user_agent(BROWSER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45));
         let builder = crate::proxy::apply_proxy(builder).map_err(anyhow::Error::msg)?;
         let http = builder.build()?;
@@ -121,7 +122,7 @@ impl HttpBackend for ReqwestBackend {
         if let Some((at, body)) = self
             .cache
             .lock()
-            .expect("restaurant cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .cloned()
             && at.elapsed() < ttl
@@ -143,7 +144,7 @@ impl HttpBackend for ReqwestBackend {
         }
         self.cache
             .lock()
-            .expect("restaurant cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string(), (Instant::now(), body.clone()));
         Ok(body)
     }
@@ -448,5 +449,27 @@ mod tests {
 
         filter_licences(&mut report, None, None, Some("rl"));
         assert_eq!(report.count, 0);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn recovers_from_poisoned_cache_mutex() {
+        let client = std::sync::Arc::new(Client::new().unwrap());
+        let poisoned = std::sync::Arc::clone(&client);
+        let _ = std::thread::spawn(move || {
+            let mut guard = poisoned.backend.cache.lock().unwrap();
+            guard.insert(
+                "cached-key".to_string(),
+                (Instant::now(), "cached-body".to_string()),
+            );
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(client.backend.cache.is_poisoned());
+        let body = client
+            .get_text("cached-key", "http://127.0.0.1:1/unused", 60)
+            .await
+            .unwrap();
+        assert_eq!(body, "cached-body");
     }
 }

@@ -1,25 +1,111 @@
 //! MCP JSON-RPC dispatch and stdio transport for restaurant sources.
 
-#[cfg(feature = "native")]
-use std::io::{BufRead, Write};
-
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+#[cfg(feature = "native")]
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[cfg(feature = "native")]
 use crate::api::Client;
 use crate::api::{self, ApiClient, HttpBackend};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
-const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
+pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(feature = "native")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LineRead {
+    Eof,
+    Line(String),
+    TooLarge,
+    InvalidUtf8,
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if exceeded {
+                return Ok(LineRead::TooLarge);
+            }
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..pos];
+            if !exceeded {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(pos + 1);
+            if exceeded {
+                return Ok(LineRead::TooLarge);
+            }
+            break;
+        }
+        let len = available.len();
+        if !exceeded {
+            if buf.len().saturating_add(len) > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(LineRead::Line(line)),
+        Err(_) => Ok(LineRead::InvalidUtf8),
+    }
+}
 
 #[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
     eprintln!("hkrestaurant MCP server listening on stdio");
-    for line in stdin.lock().lines() {
-        let line = line?;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES).await? {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let response = error_response(
+                    None,
+                    -32600,
+                    &format!("invalid request: line exceeds {MAX_STDIO_LINE_BYTES} bytes"),
+                );
+                let mut out = serde_json::to_string(&response)?;
+                out.push('\n');
+                stdout.write_all(out.as_bytes()).await?;
+                stdout.flush().await?;
+                continue;
+            }
+            LineRead::InvalidUtf8 => {
+                let response = error_response(None, -32700, "parse error: invalid UTF-8");
+                let mut out = serde_json::to_string(&response)?;
+                out.push('\n');
+                stdout.write_all(out.as_bytes()).await?;
+                stdout.flush().await?;
+                continue;
+            }
+            LineRead::Line(line) => line,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -32,14 +118,30 @@ pub async fn serve(client: Client) -> Result<()> {
             )),
         };
         if let Some(response) = response {
-            writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-            stdout.flush()?;
+            let mut out = serde_json::to_string(&response)?;
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
         }
     }
     Ok(())
 }
 
 pub async fn dispatch<H: HttpBackend>(client: &ApiClient<H>, request: &Value) -> Option<Value> {
+    if request.is_array() {
+        return Some(error_response(
+            None,
+            -32600,
+            "invalid request: JSON-RPC batch requests are not supported",
+        ));
+    }
+    if !request.is_object() {
+        return Some(error_response(
+            None,
+            -32600,
+            "invalid request: expected a JSON object",
+        ));
+    }
     let id = request.get("id").cloned();
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
@@ -85,10 +187,23 @@ fn initialize(params: Option<&Value>) -> Value {
 }
 
 fn tools() -> Value {
+    let open_world_read = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    });
+    let closed_world_read = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     json!({ "tools": [
         {
             "name": "search_restaurant_licences",
             "description": "Search the official FEHD list of licensed restaurants by name, address, district or licence type.",
+            "annotations": open_world_read,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -102,6 +217,7 @@ fn tools() -> Value {
         {
             "name": "search_openrice",
             "description": "Search OpenRice Hong Kong by cuisine, dish or restaurant name. Uses the public website JSON endpoint.",
+            "annotations": open_world_read,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -114,6 +230,7 @@ fn tools() -> Value {
         {
             "name": "list_foodpanda_vendors",
             "description": "List Foodpanda vendors delivering near a Hong Kong coordinate, optionally filtered client-side by name or cuisine.",
+            "annotations": open_world_read,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,6 +245,7 @@ fn tools() -> Value {
         {
             "name": "list_restaurant_sources",
             "description": "Describe each restaurant source, its coverage, and known limitations (including Keeta not being supported).",
+            "annotations": closed_world_read,
             "inputSchema": {"type": "object", "properties": {}}
         }
     ]})
@@ -253,4 +371,62 @@ pub fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
         "id": id,
         "error": { "code": code, "message": message }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn rejects_json_rpc_batch_arrays() {
+        let client = Client::new().unwrap();
+        let batch = json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        ]);
+        let resp = dispatch(&client, &batch).await.unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+        assert!(resp["error"]["message"].as_str().unwrap().contains("batch"));
+    }
+
+    #[test]
+    fn every_tool_has_complete_annotations() {
+        let list = tools();
+        let entries = list["tools"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        for tool in entries {
+            let ann = tool
+                .get("annotations")
+                .expect("every tool must define annotations");
+            assert_eq!(ann["readOnlyHint"], true);
+            assert_eq!(ann["destructiveHint"], false);
+            assert_eq!(ann["idempotentHint"], true);
+            assert!(ann["openWorldHint"].is_boolean());
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn bounded_line_reader_enforces_limit_and_recovers() {
+        let data = b"ok\n0123456789abcdef\nafter\r\n";
+        let mut reader = BufReader::new(&data[..]);
+
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::Line("ok".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::TooLarge
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::Line("after".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineRead::Eof
+        );
+    }
 }
