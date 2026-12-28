@@ -20,7 +20,7 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
-quick-xml = "0.42"
+quick-xml = "0.43"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 rmcp = { version = "3.11", features = [
     "server",
