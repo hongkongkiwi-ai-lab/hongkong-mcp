@@ -1,0 +1,26 @@
+services:
+  stdio:
+    build: .
+    image: hkevents:local
+    stdin_open: true
+    entrypoint: ["hkevents"]
+    command: ["mcp"]
+
+  http:
+    build: .
+    image: hkevents:local
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8787"
+      MCP_API_KEY: "${MCP_API_KEY:-}"
+      MCP_ALLOW_UNAUTHENTICATED: "${MCP_ALLOW_UNAUTHENTICATED:-}"
+      MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+    command: ["serve"]
+
+  cli:
+    profiles: ["cli"]
+    build: .
+    image: hkevents:local
+    command: ["--help"]
