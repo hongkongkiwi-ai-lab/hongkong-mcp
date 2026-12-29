@@ -1,0 +1,26 @@
+services:
+  stdio:
+    build: .
+    image: hkrestaurant:local
+    stdin_open: true
+    entrypoint: ["hkrestaurant"]
+    command: ["mcp"]
+
+  http:
+    build: .
+    image: hkrestaurant:local
+    ports:
+      - "8787:8787"
+    environment:
+      HKRESTAURANT_HOST: "0.0.0.0"
+      HKRESTAURANT_PORT: "8787"
+      MCP_API_KEY: "${MCP_API_KEY:-}"
+      MCP_ALLOW_UNAUTHENTICATED: "${MCP_ALLOW_UNAUTHENTICATED:-}"
+      MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+    command: ["serve"]
+
+  cli:
+    profiles: ["cli"]
+    build: .
+    image: hkrestaurant:local
+    command: ["--help"]
