@@ -1,0 +1,42 @@
+[package]
+name = "hongkong-pollution-skill"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Hong Kong air pollution CLI and MCP stdio server backed by EPD AQHI and HKO open data"
+license = "MIT"
+repository = "https://github.com/hongkong-ai-labs/hongkong-pollution-skill"
+readme = "README.md"
+documentation = "https://github.com/hongkong-ai-labs/hongkong-pollution-skill#readme"
+exclude = ["tests/fixtures/*", "tests/schema/*", ".github/*", ".worktrees/*"]
+keywords = ["hong-kong", "air-quality", "aqhi", "mcp", "cli"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "hongkong_pollution_skill"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hkpollution"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = ["dep:ureq", "maybe-async/is_sync"]
+
+[dependencies]
+async-trait = "0.1"
+maybe-async = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip", "charset", "socks-proxy"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
