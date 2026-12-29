@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Hong Kong MTR MCP server and CLI: live status, traffic news, next trains, routes, fares, Light Rail, MTR Bus and ferries"
 license = "MIT"
-repository = "https://github.com/hongkong-ai-labs/hongkong-mtr-skill"
+repository = "https://github.com/hongkongkiwi-ai-lab/hongkong-mcp"
 
 [lib]
 name = "mtr_hk"

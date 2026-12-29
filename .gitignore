@@ -1,0 +1,9 @@
+/target
+crates/*/target
+crates/*/worker/target
+crates/*/worker/build
+crates/*/worker/.wrangler
+.DS_Store
+*.swp
+.env
+.env.*

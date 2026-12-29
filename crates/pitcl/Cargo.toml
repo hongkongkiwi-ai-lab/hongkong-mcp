@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Ma Wan (Park Island) buses, ferries, weather, traffic and PITCL guidance as a CLI and MCP server"
 license = "MIT"
-repository = "https://github.com/hongkong-ai-labs/hongkong-pitcl-skill"
+repository = "https://github.com/hongkongkiwi-ai-lab/hongkong-mcp"
 readme = "README.md"
 keywords = ["hong-kong", "ma-wan", "park-island", "bus", "mcp"]
 categories = ["command-line-utilities"]
@@ -43,9 +43,3 @@ tokio = { version = "1", features = [
 ] }
 tokio-util = "0.7"
 unicode-width = "0.2"
-
-[profile.release]
-strip = "symbols"
-lto = "thin"
-codegen-units = 1
-panic = "abort"

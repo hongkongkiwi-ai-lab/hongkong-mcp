@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "Hong Kong air pollution CLI and MCP stdio server backed by EPD AQHI and HKO open data"
 license = "MIT"
-repository = "https://github.com/hongkong-ai-labs/hongkong-pollution-skill"
+repository = "https://github.com/hongkongkiwi-ai-lab/hongkong-mcp"
 readme = "README.md"
 documentation = "https://github.com/hongkong-ai-labs/hongkong-pollution-skill#readme"
 exclude = ["tests/fixtures/*", "tests/schema/*", ".github/*", ".worktrees/*"]
@@ -34,9 +34,3 @@ ureq = { version = "2", default-features = false, features = ["tls", "gzip", "ch
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-panic = "abort"

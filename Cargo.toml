@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airport",
+    "crates/bus",
+    "crates/chinabus",
+    "crates/events",
+    "crates/ferry",
+    "crates/jockeyclub",
+    "crates/lcsd",
+    "crates/mtr",
+    "crates/pitcl",
+    "crates/pollution",
+    "crates/restaurant",
+    "crates/weather",
+    "crates/weather/core",
+]
+exclude = [
+    "crates/*/worker",
+]
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

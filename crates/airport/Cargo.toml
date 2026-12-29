@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Live Hong Kong International Airport flight data as a CLI and an MCP server"
 license = "MIT"
-repository = "https://github.com/hongkong-ai-labs/hongkong-airport-skill"
+repository = "https://github.com/hongkongkiwi-ai-lab/hongkong-mcp"
 readme = "README.md"
 keywords = ["hong-kong", "hkia", "hkg", "flights", "mcp"]
 categories = ["command-line-utilities"]
@@ -30,7 +30,7 @@ rmcp = { version = "3.11", features = [
     "transport-streamable-http-server",
     "schemars",
 ] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,10 +49,4 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 chrono = "0.4"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-
-[profile.release]
-strip = "symbols"
-lto = "thin"
-codegen-units = 1
-panic = "abort"
+rusqlite = { version = "0.44", features = ["bundled"] }

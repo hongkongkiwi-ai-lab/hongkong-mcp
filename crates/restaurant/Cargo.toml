@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Hong Kong restaurant licences, OpenRice search and Foodpanda listings as a CLI and MCP server"
 license = "MIT"
-repository = "https://github.com/hongkong-ai-labs/hongkong-restaurant-skill"
+repository = "https://github.com/hongkongkiwi-ai-lab/hongkong-mcp"
 readme = "README.md"
 keywords = ["hong-kong", "restaurants", "openrice", "foodpanda", "mcp"]
 categories = ["command-line-utilities"]
@@ -36,9 +36,3 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"], optional = true }
-
-[profile.release]
-strip = "symbols"
-lto = "thin"
-codegen-units = 1
-panic = "abort"

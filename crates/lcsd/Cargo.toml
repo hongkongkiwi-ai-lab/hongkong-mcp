@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Hong Kong LCSD beaches, pools, parks and leisure facilities as a CLI and an MCP server"
 license = "MIT"
-repository = "https://github.com/hongkong-ai-labs/hongkong-lcsd-skill"
+repository = "https://github.com/hongkongkiwi-ai-lab/hongkong-mcp"
 readme = "README.md"
 keywords = ["hong-kong", "lcsd", "beaches", "swimming-pools", "mcp"]
 categories = ["command-line-utilities"]
@@ -43,9 +43,3 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "wasmbind"] }
-
-[profile.release]
-strip = "symbols"
-lto = "thin"
-codegen-units = 1
-panic = "abort"
