@@ -1,0 +1,48 @@
+name: Release Crate
+
+on:
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: "Crate directory under crates/ to release"
+        required: true
+        type: choice
+        options:
+          - airport
+          - bus
+          - chinabus
+          - events
+          - ferry
+          - jockeyclub
+          - lcsd
+          - mtr
+          - pitcl
+          - pollution
+          - restaurant
+          - weather
+      tag:
+        description: "Release tag to build and publish (e.g. airport-v0.1.0)"
+        required: true
+        type: string
+      publish:
+        description: "Publish/update the GitHub Release (false = build-only dry run)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.crate }}-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    uses: hongkongkiwi-ai-lab/.github/.github/workflows/release-rust.yml@main
+    with:
+      tag: ${{ inputs.tag }}
+      package-dir: crates/${{ inputs.crate }}
+      linux-libc: musl
+      verify-version: false
+      publish: ${{ inputs.publish }}
