@@ -1,0 +1,46 @@
+[package]
+name = "hongkong-ferry-skill"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Hong Kong ferry ETAs and timetables as a CLI and an MCP server"
+license = "MIT"
+repository = "https://github.com/hongkong-ai-labs/hongkong-ferry-skill"
+readme = "README.md"
+keywords = ["hong-kong", "ferry", "hkkf", "sun-ferry", "mcp"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "hongkong_ferry_skill"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hkferry"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native", "source-hkkf", "source-sunferry"]
+native = ["dep:axum", "dep:clap", "dep:reqwest", "dep:tokio"]
+source-hkkf = ["dep:csv", "dep:regex"]
+source-sunferry = ["dep:csv", "dep:regex"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+csv = { version = "1", optional = true }
+regex = { version = "1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal"], optional = true }
+web-time = "1"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

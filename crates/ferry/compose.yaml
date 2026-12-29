@@ -1,0 +1,27 @@
+services:
+  stdio:
+    build: .
+    image: hkferry:local
+    stdin_open: true
+    entrypoint: ["hkferry"]
+    command: ["mcp"]
+
+  http:
+    build: .
+    image: hkferry:local
+    ports:
+      - "8080:8080"
+    environment:
+      HKFERRY_HOST: "0.0.0.0"
+      HKFERRY_PORT: "8080"
+      MCP_API_KEY: "${MCP_API_KEY:-}"
+      MCP_ALLOW_UNAUTHENTICATED: "${MCP_ALLOW_UNAUTHENTICATED:-}"
+      MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+    entrypoint: ["hkferry"]
+    command: ["serve"]
+
+  cli:
+    profiles: ["cli"]
+    build: .
+    image: hkferry:local
+    command: ["--help"]
