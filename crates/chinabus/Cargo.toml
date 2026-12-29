@@ -37,4 +37,4 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "time"], optional = true }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"], optional = true }
