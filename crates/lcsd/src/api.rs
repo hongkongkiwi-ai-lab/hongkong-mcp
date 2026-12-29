@@ -69,6 +69,7 @@ impl ReqwestBackend {
     pub fn new() -> Result<Self> {
         let builder = HttpClient::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .gzip(true)
             .http1_allow_obsolete_multiline_headers_in_responses(true)
