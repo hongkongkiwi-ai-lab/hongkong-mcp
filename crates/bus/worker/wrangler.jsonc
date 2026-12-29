@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hongkong-bus-mcp",
+  "compatibility_date": "2026-04-19",
+  "main": "build/worker/shim.mjs",
+  "observability": {
+    "enabled": true
+  },
+  "build": {
+    "command": "bash build.sh"
+  }
+}
