@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "hongkong-jockeyclub": {
+      "command": "hkjc",
+      "args": ["mcp"]
+    }
+  }
+}
