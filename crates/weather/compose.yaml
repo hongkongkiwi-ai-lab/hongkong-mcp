@@ -1,0 +1,28 @@
+services:
+  http:
+    build: .
+    image: hkweather:local
+    ports:
+      - "8921:8921"
+    environment:
+      HKWEATHER_HOST: "0.0.0.0"
+      HKWEATHER_PORT: "8921"
+      HKWEATHER_API_KEY: "${HKWEATHER_API_KEY:-}"
+      MCP_API_KEY: "${MCP_API_KEY:-}"
+      MCP_ALLOW_UNAUTHENTICATED: "${MCP_ALLOW_UNAUTHENTICATED:-}"
+      MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+    command: ["serve"]
+
+  stdio:
+    profiles: ["stdio"]
+    build: .
+    image: hkweather:local
+    stdin_open: true
+    entrypoint: ["hkweather"]
+    command: ["mcp"]
+
+  cli:
+    profiles: ["cli"]
+    build: .
+    image: hkweather:local
+    command: ["--help"]

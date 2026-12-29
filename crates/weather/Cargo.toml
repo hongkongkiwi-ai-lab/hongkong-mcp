@@ -1,0 +1,52 @@
+[package]
+name = "hongkong-weather-skill"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Hong Kong Observatory weather data as a CLI and an MCP server"
+license = "MIT"
+repository = "https://github.com/hongkong-ai-labs/hongkong-weather-skill"
+readme = "README.md"
+keywords = ["hong-kong", "weather", "hko", "forecast", "mcp"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "hk_weather"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hkweather"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = [
+    "dep:axum",
+    "dep:clap",
+    "dep:hongkong-skill-core",
+    "dep:reqwest",
+    "dep:tokio",
+]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", optional = true }
+hongkong-skill-core = { path = "core", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock", "wasmbind"] }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal"], optional = true }
+
+[workspace]
+members = ["core"]
+exclude = ["worker"]
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
