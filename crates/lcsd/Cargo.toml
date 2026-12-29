@@ -1,0 +1,51 @@
+[package]
+name = "hongkong-lcsd-skill"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Hong Kong LCSD beaches, pools, parks and leisure facilities as a CLI and an MCP server"
+license = "MIT"
+repository = "https://github.com/hongkong-ai-labs/hongkong-lcsd-skill"
+readme = "README.md"
+keywords = ["hong-kong", "lcsd", "beaches", "swimming-pools", "mcp"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "hklcsd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hklcsd"
+path = "src/main.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "hklcsd-mcp"
+path = "src/bin/hklcsd-mcp.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = ["dep:clap", "dep:clap_complete", "dep:clap_mangen", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+clap_complete = { version = "4", optional = true }
+clap_mangen = { version = "0.3", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls", "charset", "socks"], optional = true }
+scraper = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "wasmbind"] }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
