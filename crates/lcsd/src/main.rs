@@ -214,6 +214,12 @@ enum Command {
         /// Legacy alias for --api-key (env: HK_LCSD_MCP_TOKEN).
         #[arg(long, env = "HK_LCSD_MCP_TOKEN")]
         token: Option<String>,
+        /// Allow binding HTTP to a non-loopback address without an API key (also MCP_ALLOW_UNAUTHENTICATED=1).
+        #[arg(long = "allow-unauthenticated")]
+        allow_unauthenticated: bool,
+        /// Comma-separated additional allowed HTTP Origin values (also MCP_ALLOWED_ORIGINS).
+        #[arg(long = "allowed-origins", value_name = "ORIGINS")]
+        allowed_origins: Option<String>,
     },
     /// Print a shell completion script.
     Completions {
@@ -328,6 +334,8 @@ fn main() -> Result<()> {
             port,
             api_key,
             token,
+            allow_unauthenticated,
+            allowed_origins,
         } => {
             let client = Client::new()?;
             let auth = api_key
@@ -336,11 +344,27 @@ fn main() -> Result<()> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let allow_unauthenticated = *allow_unauthenticated
+                || std::env::var("MCP_ALLOW_UNAUTHENTICATED")
+                    .ok()
+                    .is_some_and(|value| hklcsd::mcp::env_flag_truthy(&value));
+            let allowed_origins = allowed_origins
+                .clone()
+                .or_else(|| std::env::var("MCP_ALLOWED_ORIGINS").ok())
+                .map(|raw| hklcsd::mcp::parse_allowed_origins(&raw))
+                .unwrap_or_default();
+            let options = hklcsd::mcp::HttpOptions {
+                token: auth,
+                allow_unauthenticated,
+                allowed_origins,
+            };
             return match resolve_mcp_bind(bind.as_deref(), host.as_deref(), *port) {
                 Some(address) => tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()?
-                    .block_on(hklcsd::mcp::serve_http(client, &address, auth)),
+                    .block_on(hklcsd::mcp::serve_http_with_options(
+                        client, &address, options,
+                    )),
                 None => hklcsd::mcp::serve_blocking(client),
             };
         }

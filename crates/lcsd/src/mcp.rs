@@ -6,16 +6,20 @@
 //! so an LCSD outage never looks like a broken server.
 
 #[cfg(feature = "native")]
-use std::io::{BufRead, Write};
+use std::net::IpAddr;
 #[cfg(feature = "native")]
 use std::sync::Arc;
+#[cfg(feature = "native")]
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 #[cfg(feature = "native")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "native")]
 use tokio::net::TcpStream;
+#[cfg(feature = "native")]
+use tokio::sync::Semaphore;
 
 use crate::api::{self, Client, HttpBackend};
 use crate::catalogue::{self, Group};
@@ -27,19 +31,128 @@ use crate::render;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 #[cfg(feature = "native")]
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(feature = "native")]
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+#[cfg(feature = "native")]
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "native")]
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "native")]
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 pub const SERVER_NAME: &str = "hongkong-lcsd-skill";
 
+/// Configuration for the HTTP MCP server.
+#[derive(Debug, Clone, Default)]
+pub struct HttpOptions {
+    pub token: Option<String>,
+    pub allow_unauthenticated: bool,
+    pub allowed_origins: Vec<String>,
+}
+
+/// Parse a comma-separated list of allowed origins (from `--allowed-origins` or `MCP_ALLOWED_ORIGINS`).
+pub fn parse_allowed_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Returns true for truthy environment flag values (`1`, `true`, `yes`, `on`).
+pub fn env_flag_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(feature = "native")]
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+#[cfg(feature = "native")]
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            let line = String::from_utf8(buf)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            return Ok(BoundedLine::Line(line));
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..newline_pos];
+            if !too_long {
+                let effective = chunk.strip_suffix(b"\r").unwrap_or(chunk);
+                if buf.len() + effective.len() > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(effective);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            let line = String::from_utf8(buf)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            return Ok(BoundedLine::Line(line));
+        }
+        let len = available.len();
+        if !too_long {
+            if buf.len() + len > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 /// Serve MCP over stdio until EOF.
 #[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
     eprintln!("hklcsd MCP server listening on stdio");
-    for line in stdin.lock().lines() {
-        let line = line?;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let response = error_response(
+                    None,
+                    -32600,
+                    &format!("invalid request: line exceeds {MAX_STDIO_LINE_BYTES} bytes"),
+                );
+                let mut out = serde_json::to_string(&response)?;
+                out.push('\n');
+                stdout.write_all(out.as_bytes()).await?;
+                stdout.flush().await?;
+                continue;
+            }
+            BoundedLine::Line(line) => line,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -52,8 +165,10 @@ pub async fn serve(client: Client) -> Result<()> {
             )),
         };
         if let Some(response) = response {
-            writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-            stdout.flush()?;
+            let mut out = serde_json::to_string(&response)?;
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
         }
     }
     Ok(())
@@ -74,37 +189,120 @@ pub fn serve_blocking(client: Client) -> Result<()> {
 /// Serve MCP's streamable HTTP transport at `POST /mcp` and health probe at `GET /health`.
 #[cfg(feature = "native")]
 pub async fn serve_http(client: Client, address: &str, token: Option<String>) -> Result<()> {
+    serve_http_with_options(
+        client,
+        address,
+        HttpOptions {
+            token,
+            ..HttpOptions::default()
+        },
+    )
+    .await
+}
+
+/// Serve MCP's streamable HTTP transport with explicit security options.
+#[cfg(feature = "native")]
+pub async fn serve_http_with_options(
+    client: Client,
+    address: &str,
+    options: HttpOptions,
+) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("binding the MCP HTTP server to {address}"))?;
     let local = listener.local_addr()?;
-    if !local.ip().is_loopback() && token.is_none() {
-        eprintln!(
-            "warning: MCP HTTP server bound to non-loopback address {local} without --api-key (or MCP_API_KEY)"
+    if !local.ip().is_loopback() && options.token.is_none() && !options.allow_unauthenticated {
+        bail!(
+            "refusing to expose the MCP server on {local} without --api-key (or MCP_API_KEY / HK_LCSD_MCP_TOKEN); pass --allow-unauthenticated or set MCP_ALLOW_UNAUTHENTICATED=1 to override"
         );
     }
+    let normalized_origins: Vec<ParsedOrigin> = options
+        .allowed_origins
+        .iter()
+        .filter_map(|raw| parse_origin(raw))
+        .collect();
+    let config = Arc::new(HttpServerConfig {
+        token: options.token,
+        bind_is_loopback: local.ip().is_loopback(),
+        allowed_origins: normalized_origins,
+    });
     eprintln!("hklcsd MCP server listening on http://{local}/mcp (health: http://{local}/health)");
     let client = Arc::new(client);
-    let token = Arc::new(token);
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .context("accepting an MCP HTTP connection")?;
+        let permit = tokio::select! {
+            _ = &mut shutdown => {
+                eprintln!("hklcsd MCP server shutting down");
+                break;
+            }
+            permit = semaphore.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            }
+        };
+        let accepted = tokio::select! {
+            _ = &mut shutdown => {
+                drop(permit);
+                eprintln!("hklcsd MCP server shutting down");
+                break;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = accepted.context("accepting an MCP HTTP connection")?;
         let client = Arc::clone(&client);
-        let token = Arc::clone(&token);
+        let config = Arc::clone(&config);
         tokio::spawn(async move {
-            if let Err(error) = handle_http(&client, stream, token.as_deref()).await {
+            let _permit = permit;
+            if let Err(error) = handle_http(&client, stream, &config).await {
                 eprintln!("hklcsd MCP HTTP {peer}: {error:#}");
             }
         });
     }
+    let _ = tokio::time::timeout(
+        SHUTDOWN_DRAIN_TIMEOUT,
+        semaphore.acquire_many(MAX_CONCURRENT_CONNECTIONS as u32),
+    )
+    .await;
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let _ = signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(feature = "native")]
+struct HttpServerConfig {
+    token: Option<String>,
+    bind_is_loopback: bool,
+    allowed_origins: Vec<ParsedOrigin>,
 }
 
 #[cfg(feature = "native")]
 struct HttpRequest {
     method: String,
     path: String,
+    version: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -117,29 +315,101 @@ impl HttpRequest {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    fn header_count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .count()
+    }
 }
 
 #[cfg(feature = "native")]
-async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>) -> Result<()> {
-    let request = match read_http_request(&mut stream).await {
-        Ok(request) => request,
-        Err(error) => {
-            respond(
-                &mut stream,
-                400,
-                "Bad Request",
-                "text/plain; charset=utf-8",
-                error.to_string().as_bytes(),
-                &[],
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+enum HttpReadError {
+    Closed,
+    BadRequest(String),
+    PayloadTooLarge(String),
+    HeadersTooLarge,
+}
 
-    let origin = request.header("origin").unwrap_or_default().to_string();
-    if !origin.is_empty() && !allowed_origin(&origin) {
-        respond(
+#[cfg(feature = "native")]
+async fn handle_http(
+    client: &Client,
+    mut stream: TcpStream,
+    config: &HttpServerConfig,
+) -> Result<()> {
+    let request =
+        match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await {
+            Ok(Ok(request)) => request,
+            Ok(Err(HttpReadError::Closed)) => return Ok(()),
+            Err(_) => {
+                let _ = respond_with_timeout(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "text/plain; charset=utf-8",
+                    b"request timed out\n",
+                    &[],
+                )
+                .await;
+                return Ok(());
+            }
+            Ok(Err(HttpReadError::HeadersTooLarge)) => {
+                respond_with_timeout(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain; charset=utf-8",
+                    b"request headers are too large\n",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(HttpReadError::PayloadTooLarge(message))) => {
+                respond_with_timeout(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    "text/plain; charset=utf-8",
+                    format!("{message}\n").as_bytes(),
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(HttpReadError::BadRequest(message))) => {
+                respond_with_timeout(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    format!("{message}\n").as_bytes(),
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+    if let Err((status, reason, message)) = validate_host(&request, config) {
+        respond_with_timeout(
+            &mut stream,
+            status,
+            reason,
+            "text/plain; charset=utf-8",
+            message.as_bytes(),
+            &[],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let origin = request.header("origin").map(str::to_string);
+    if let Some(ref origin_value) = origin
+        && !allowed_origin(origin_value, &config.allowed_origins)
+    {
+        respond_with_timeout(
             &mut stream,
             403,
             "Forbidden",
@@ -150,23 +420,22 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
         .await?;
         return Ok(());
     }
-    let cors: Vec<(&str, &str)> = if origin.is_empty() {
-        Vec::new()
-    } else {
-        vec![
-            ("Access-Control-Allow-Origin", origin.as_str()),
+    let cors: Vec<(&str, &str)> = match origin.as_deref() {
+        None => Vec::new(),
+        Some(origin_value) => vec![
+            ("Access-Control-Allow-Origin", origin_value),
             ("Vary", "Origin"),
             (
                 "Access-Control-Allow-Headers",
                 "authorization, x-api-key, content-type, mcp-protocol-version",
             ),
-        ]
+        ],
     };
 
     if request.method == "OPTIONS" {
         let mut headers = cors.clone();
         headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
-        respond(
+        respond_with_timeout(
             &mut stream,
             204,
             "No Content",
@@ -183,7 +452,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             "server": SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
         });
-        respond(
+        respond_with_timeout(
             &mut stream,
             200,
             "OK",
@@ -197,7 +466,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
     if request.method != "POST" {
         let mut headers = cors.clone();
         headers.push(("Allow", "GET, POST, OPTIONS"));
-        respond(
+        respond_with_timeout(
             &mut stream,
             405,
             "Method Not Allowed",
@@ -209,7 +478,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
         return Ok(());
     }
     if request.path != "/mcp" && request.path != "/" {
-        respond(
+        respond_with_timeout(
             &mut stream,
             404,
             "Not Found",
@@ -220,7 +489,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
         .await?;
         return Ok(());
     }
-    if let Some(token) = token
+    if let Some(token) = config.token.as_deref()
         && !auth_matches(
             request.header("authorization"),
             request.header("x-api-key"),
@@ -229,7 +498,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
     {
         let mut headers = cors.clone();
         headers.push(("WWW-Authenticate", "Bearer"));
-        respond(
+        respond_with_timeout(
             &mut stream,
             401,
             "Unauthorized",
@@ -240,12 +509,26 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
         .await?;
         return Ok(());
     }
+    if let Some(version) = request.header("mcp-protocol-version")
+        && !SUPPORTED_VERSIONS.contains(&version)
+    {
+        respond_with_timeout(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/plain; charset=utf-8",
+            format!("unsupported MCP protocol version ({version})\n").as_bytes(),
+            &cors,
+        )
+        .await?;
+        return Ok(());
+    }
 
-    let request: Value = match serde_json::from_slice(&request.body) {
+    let message: Value = match serde_json::from_slice(&request.body) {
         Ok(value) => value,
         Err(error) => {
             let response = error_response(None, -32700, &format!("parse error: {error}"));
-            respond(
+            respond_with_timeout(
                 &mut stream,
                 200,
                 "OK",
@@ -257,10 +540,27 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             return Ok(());
         }
     };
+    if message.is_array() {
+        let response = error_response(
+            None,
+            -32600,
+            "invalid request: JSON-RPC batches are not supported",
+        );
+        respond_with_timeout(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            serde_json::to_string(&response)?.as_bytes(),
+            &cors,
+        )
+        .await?;
+        return Ok(());
+    }
 
-    match dispatch(client, &request).await {
+    match dispatch(client, &message).await {
         Some(response) => {
-            respond(
+            respond_with_timeout(
                 &mut stream,
                 200,
                 "OK",
@@ -271,7 +571,7 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
             .await?;
         }
         None => {
-            respond(
+            respond_with_timeout(
                 &mut stream,
                 202,
                 "Accepted",
@@ -286,7 +586,9 @@ async fn handle_http(client: &Client, mut stream: TcpStream, token: Option<&str>
 }
 
 #[cfg(feature = "native")]
-async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::result::Result<HttpRequest, HttpReadError> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
 
@@ -295,49 +597,121 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
             break position;
         }
         if buffer.len() > MAX_HEADER_BYTES {
-            bail!("request headers are too large");
+            return Err(HttpReadError::HeadersTooLarge);
         }
-        let read = stream.read(&mut chunk).await.context("reading request")?;
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| HttpReadError::BadRequest(format!("reading request: {error}")))?;
         if read == 0 {
-            bail!("connection closed before the request headers were complete");
+            if buffer.is_empty() {
+                return Err(HttpReadError::Closed);
+            }
+            return Err(HttpReadError::BadRequest(
+                "connection closed before the request headers were complete".to_string(),
+            ));
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
 
-    let headers_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-    let mut lines = headers_text.lines();
-    let request_line = lines.next().context("missing request line")?;
+    let headers_text = std::str::from_utf8(&buffer[..header_end])
+        .map_err(|_| HttpReadError::BadRequest("request headers are not UTF-8".to_string()))?;
+    let mut lines = headers_text.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("missing request line".to_string()))?;
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().context("missing method")?.to_string();
-    let path = parts.next().context("missing path")?.to_string();
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
-        .collect();
-    let length: usize = headers
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("missing method".to_string()))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("missing path".to_string()))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP version".to_string()))?
+        .to_string();
+    if parts.next().is_some() {
+        return Err(HttpReadError::BadRequest(
+            "malformed request line".to_string(),
+        ));
+    }
+    let path = target.split('?').next().unwrap_or(target).to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| HttpReadError::BadRequest("malformed request header".to_string()))?;
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(HttpReadError::BadRequest(
+                "malformed request header name".to_string(),
+            ));
+        }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
+    }
+    if headers
         .iter()
-        .find(|(name, _)| name == "content-length")
-        .and_then(|(_, value)| value.parse().ok())
-        .unwrap_or(0);
+        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err(HttpReadError::BadRequest(
+            "transfer-encoding is not supported".to_string(),
+        ));
+    }
+    let content_lengths: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if content_lengths.len() > 1 {
+        return Err(HttpReadError::BadRequest(
+            "multiple content-length headers are not allowed".to_string(),
+        ));
+    }
+    let length: usize = match content_lengths.first() {
+        Some(value) => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpReadError::BadRequest(
+                    "invalid content-length".to_string(),
+                ));
+            }
+            value
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::BadRequest("invalid content-length".to_string()))?
+        }
+        None => 0,
+    };
     if length > MAX_BODY_BYTES {
-        bail!("request body is too large");
+        return Err(HttpReadError::PayloadTooLarge(
+            "request body is too large".to_string(),
+        ));
     }
 
     let mut body = buffer[header_end + 4..].to_vec();
     if body.len() > MAX_BODY_BYTES {
-        bail!("request body is too large");
+        return Err(HttpReadError::PayloadTooLarge(
+            "request body is too large".to_string(),
+        ));
     }
     while body.len() < length {
         let read = stream
             .read(&mut chunk)
             .await
-            .context("reading request body")?;
+            .map_err(|error| HttpReadError::BadRequest(format!("reading request body: {error}")))?;
         if read == 0 {
-            bail!("connection closed before the request body was complete");
+            return Err(HttpReadError::BadRequest(
+                "connection closed before the request body was complete".to_string(),
+            ));
         }
         body.extend_from_slice(&chunk[..read]);
         if body.len() > MAX_BODY_BYTES {
-            bail!("request body is too large");
+            return Err(HttpReadError::PayloadTooLarge(
+                "request body is too large".to_string(),
+            ));
         }
     }
     body.truncate(length);
@@ -345,6 +719,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     Ok(HttpRequest {
         method,
         path,
+        version,
         headers,
         body,
     })
@@ -391,18 +766,154 @@ fn auth_matches(authorization: Option<&str>, api_key: Option<&str>, expected: &s
 }
 
 #[cfg(feature = "native")]
-fn allowed_origin(origin: &str) -> bool {
-    let Some((_, authority)) = origin.split_once("://") else {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+#[cfg(feature = "native")]
+fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    if authority.is_empty()
+        || authority.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+        })
+    {
+        return None;
+    }
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let ip: IpAddr = addr.parse().ok()?;
+        if !matches!(ip, IpAddr::V6(_)) {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (ip.to_string(), port)
+    } else {
+        let mut parts = authority.split(':');
+        let raw_host = parts.next()?;
+        let port = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        if raw_host.is_empty()
+            || !raw_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        (raw_host.to_ascii_lowercase(), port)
+    };
+    let port = match port_str {
+        None => None,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = raw.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        }
+    };
+    Some((host, port))
+}
+
+#[cfg(feature = "native")]
+fn parse_origin(origin: &str) -> Option<ParsedOrigin> {
+    if origin.is_empty()
+        || origin
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (scheme, authority) = origin.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (host, port) = parse_host_port(authority)?;
+    Some(ParsedOrigin { scheme, host, port })
+}
+
+#[cfg(feature = "native")]
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(feature = "native")]
+fn allowed_origin(origin: &str, extra_allowed: &[ParsedOrigin]) -> bool {
+    let Some(parsed) = parse_origin(origin) else {
         return false;
     };
-    let authority = authority.split('/').next().unwrap_or(authority);
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
+    if is_loopback_host(&parsed.host) {
+        return true;
+    }
+    extra_allowed.contains(&parsed)
+}
+
+#[cfg(feature = "native")]
+fn validate_host(
+    request: &HttpRequest,
+    config: &HttpServerConfig,
+) -> std::result::Result<(), (u16, &'static str, &'static str)> {
+    let host_count = request.header_count("host");
+    if host_count > 1 {
+        return Err((
+            400,
+            "Bad Request",
+            "multiple Host headers are not allowed\n",
+        ));
+    }
+    let Some(raw_host) = request.header("host") else {
+        if request.version.eq_ignore_ascii_case("HTTP/1.1") {
+            return Err((400, "Bad Request", "Host header is required\n"));
+        }
+        return Ok(());
     };
-    let host = host.to_ascii_lowercase();
-    host == "localhost" || host == "127.0.0.1" || host == "::1"
+    let Some((host, _)) = parse_host_port(raw_host) else {
+        return Err((400, "Bad Request", "invalid Host header\n"));
+    };
+    if config.bind_is_loopback
+        && !is_loopback_host(&host)
+        && !config
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed.host == host)
+    {
+        return Err((403, "Forbidden", "host is not allowed\n"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+async fn respond_with_timeout(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> Result<()> {
+    tokio::time::timeout(
+        HTTP_WRITE_TIMEOUT,
+        respond(stream, status, reason, content_type, body, headers),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out writing HTTP response"))?
 }
 
 #[cfg(feature = "native")]
@@ -484,10 +995,23 @@ fn initialize(params: Option<&Value>) -> Value {
 
 /// Every advertised tool, with its JSON Schema.
 pub fn tools() -> Value {
+    let live_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    });
+    let offline_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     json!({ "tools": [
         {
             "name": "hk_lcsd_facilities",
             "description": "Search LCSD facilities by free text, district, group or layer: beaches, swimming pools, parks, barbecue sites, sports centres, pitches and courts, skateparks, pet gardens and the rest of the published layers. Returns name, district, address, coordinates, phone, opening hours and facilities. Pass lat/lon to rank by distance.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -507,6 +1031,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_layers",
             "description": "List the LCSD facility layers this server can query, with code, group and payload shape. Use it to pick a layer code for hk_lcsd_facilities.",
+            "annotations": offline_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -517,6 +1042,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_venues",
             "description": "LCSD venues with official opening hours, phone, fax, email and page URL: beaches, pools, sports centres, major parks, libraries, museums, performance venues and district leisure services offices. Use for 'what time does X open'.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -531,6 +1057,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_pools_live",
             "description": "Live admission figures for every LCSD public swimming pool: status (open/closed/annual maintenance), maximum capacity, current bathers, allowed admission and utilisation. Refetched on every call.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -547,6 +1074,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_pool_detail",
             "description": "Pool facilities, dimensions and depths, barrier-free access, winter opening sessions and the weekly cleansing weekday for LCSD public pools, optionally for one district.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -558,6 +1086,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_beach_quality",
             "description": "EPD beach water quality grading for every graded beach, with an advisory block for beaches rated Poor or Very Poor. Grades come from the official weekly grading feed.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -570,6 +1099,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_beach_history",
             "description": "One beach's sampling history for the current year: every sampling date with its grade and E. coli count per 100 ml, plus the year-to-date tally. Use code from hk_lcsd_beach_quality (e.g. CAS, CW2) or a beach name.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -582,6 +1112,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_bookings",
             "description": "Live free booking slots from SmartPLAY for tennis, badminton, basketball and volleyball: venue, district, date, session time and number of free courts.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -596,6 +1127,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_programmes",
             "description": "LCSD community recreation and sports programmes with venue, dates, fee, quota, places left, age range and enrolment window or walk-in entry.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -613,6 +1145,7 @@ pub fn tools() -> Value {
         {
             "name": "hk_lcsd_beach_attendance",
             "description": "Yearly attendance for each gazetted beach, with remarks such as 'Lifeguard services not available'. Use for popularity comparisons between beaches.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -643,6 +1176,7 @@ async fn call<H: HttpBackend>(
             id,
             json!({
                 "content": [{ "type": "text", "text": text }],
+                "structuredContent": { "tool": name, "text": text },
                 "isError": false
             }),
         ),
@@ -955,9 +1489,25 @@ mod tests {
         let tools = listed["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 10);
         for tool in tools {
-            assert!(tool["name"].as_str().unwrap().starts_with("hk_lcsd_"));
+            let name = tool["name"].as_str().unwrap();
+            assert!(name.starts_with("hk_lcsd_"));
             assert!(tool["description"].as_str().unwrap().len() > 40);
             assert_eq!(tool["inputSchema"]["type"], "object");
+            let ann = tool["annotations"].as_object().expect("tool annotations");
+            assert_eq!(ann.get("readOnlyHint").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(true)
+            );
+            let expected_open_world = name != "hk_lcsd_layers";
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(expected_open_world)
+            );
         }
     }
 
@@ -987,18 +1537,85 @@ mod tests {
     }
 
     #[test]
-    fn bearer_comparison_is_exact() {
+    fn bearer_comparison_is_exact_and_case_insensitive_scheme() {
         assert!(bearer_matches(Some("Bearer abc"), "abc"));
+        assert!(bearer_matches(Some("bearer abc"), "abc"));
+        assert!(bearer_matches(Some("BEARER abc"), "abc"));
         assert!(!bearer_matches(Some("Bearer abd"), "abc"));
         assert!(!bearer_matches(Some("Basic abc"), "abc"));
         assert!(!bearer_matches(None, "abc"));
     }
 
     #[test]
-    fn loopback_origins_only() {
-        assert!(allowed_origin("http://localhost:3000"));
-        assert!(allowed_origin("http://127.0.0.1"));
-        assert!(!allowed_origin("https://evil.example"));
+    fn loopback_and_explicit_origins_only() {
+        assert!(allowed_origin("http://localhost:3000", &[]));
+        assert!(allowed_origin("http://127.0.0.1", &[]));
+        assert!(allowed_origin("http://[::1]:8791", &[]));
+        assert!(!allowed_origin("https://evil.example", &[]));
+        assert!(!allowed_origin("http://localhost\r\nX-Injected: 1", &[]));
+        assert!(!allowed_origin("http://localhost/evil", &[]));
+        assert!(!allowed_origin("http://localhost@evil.com", &[]));
+        assert!(!allowed_origin("javascript://localhost", &[]));
+
+        let extra = vec![parse_origin("https://app.example.com:8443").unwrap()];
+        assert!(allowed_origin("https://app.example.com:8443", &extra));
+        assert!(allowed_origin("HTTPS://APP.EXAMPLE.COM:8443", &extra));
+        assert!(!allowed_origin("https://app.example.com", &extra));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_enforces_limit_and_recovers() {
+        let mut reader = tokio::io::BufReader::new(&b"short\n0123456789abcdef\nnext\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Line("short".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Line("next".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_includes_structured_content() {
+        let client = Client::new().unwrap();
+        let response = call(
+            &client,
+            Some(json!(1)),
+            Some(&json!({
+                "name": "hk_lcsd_layers",
+                "arguments": { "group": "water" }
+            })),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(
+            response["result"]["structuredContent"]["tool"],
+            "hk_lcsd_layers"
+        );
+        assert!(
+            response["result"]["structuredContent"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("beaches")
+        );
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_refuses_without_auth() {
+        let client = Client::new().unwrap();
+        let err = serve_http_with_options(client, "0.0.0.0:0", HttpOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing to expose"));
     }
 
     #[test]
@@ -1058,12 +1675,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client_clone = client.clone();
-        let token_owned = token.map(str::to_string);
+        let config = HttpServerConfig {
+            token: token.map(str::to_string),
+            bind_is_loopback: true,
+            allowed_origins: Vec::new(),
+        };
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_http(&client_clone, stream, token_owned.as_deref())
-                .await
-                .unwrap();
+            handle_http(&client_clone, stream, &config).await.unwrap();
         });
         let mut conn = TcpStream::connect(addr).await.unwrap();
         conn.write_all(raw_request).await.unwrap();
@@ -1105,5 +1724,58 @@ mod tests {
         let ok = send_raw_http(&client, Some("secret-key"), x_api_key_req.as_bytes()).await;
         assert!(ok.starts_with("HTTP/1.1 200 OK"));
         assert!(ok.contains("\"id\":1"));
+    }
+
+    #[tokio::test]
+    async fn http_hardening_rejects_bad_headers_origins_hosts_and_versions() {
+        let client = Client::new().unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // Invalid Content-Length is rejected with 400.
+        let bad_cl = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: notanumber\r\n\r\n{body}"
+        );
+        let resp = send_raw_http(&client, None, bad_cl.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // Transfer-Encoding is rejected with 400.
+        let te_req =
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let resp = send_raw_http(&client, None, te_req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // Foreign Host on loopback bind is rejected with 403.
+        let bad_host = format!(
+            "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw_http(&client, None, bad_host.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Foreign Origin is rejected with 403.
+        let bad_origin = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw_http(&client, None, bad_origin.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Unsupported MCP-Protocol-Version is rejected with 400.
+        let bad_ver = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMCP-Protocol-Version: 1999-01-01\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw_http(&client, None, bad_ver.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // JSON-RPC batch array is rejected with -32600.
+        let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#;
+        let batch_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{batch}",
+            batch.len()
+        );
+        let resp = send_raw_http(&client, None, batch_req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("-32600"));
     }
 }
