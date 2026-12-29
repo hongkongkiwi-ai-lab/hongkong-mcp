@@ -4,39 +4,139 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use serde_json::{Value, json};
 #[cfg(feature = "native")]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::api::{Client, today_hkt};
 use crate::render;
 
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05"];
+
+#[cfg(feature = "native")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            let line = String::from_utf8(buf)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            return Ok(BoundedLine::Line(line));
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..newline_pos];
+            if !too_long {
+                let effective = chunk.strip_suffix(b"\r").unwrap_or(chunk);
+                if buf.len() + effective.len() > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(effective);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            let line = String::from_utf8(buf)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            return Ok(BoundedLine::Line(line));
+        }
+        let len = available.len();
+        if !too_long {
+            if buf.len() + len > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 #[cfg(feature = "native")]
 pub async fn serve(client: Client) -> Result<()> {
     let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
     let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let request = match serde_json::from_str::<Value>(line) {
-            Ok(request) => request,
-            Err(error) => {
-                let response = parse_error(error);
+    loop {
+        match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("invalid request: line exceeds {MAX_STDIO_LINE_BYTES} bytes")
+                    }
+                });
                 stdout
                     .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
                     .await?;
                 stdout.flush().await?;
-                continue;
             }
-        };
-        let Some(response) = dispatch(&client, &request).await else {
-            continue;
-        };
-        stdout
-            .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
-            .await?;
-        stdout.flush().await?;
+            BoundedLine::Line(line) => {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let request = match serde_json::from_str::<Value>(line) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        let response = parse_error(error);
+                        stdout
+                            .write_all(
+                                format!("{}\n", serde_json::to_string(&response)?).as_bytes(),
+                            )
+                            .await?;
+                        stdout.flush().await?;
+                        continue;
+                    }
+                };
+                if request.is_array() {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32600,
+                            "message": "invalid request: JSON-RPC batches are not supported"
+                        }
+                    });
+                    stdout
+                        .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
+                        .await?;
+                    stdout.flush().await?;
+                    continue;
+                }
+                let Some(response) = dispatch(&client, &request).await else {
+                    continue;
+                };
+                stdout
+                    .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
+                    .await?;
+                stdout.flush().await?;
+            }
+        }
     }
     Ok(())
 }
@@ -49,18 +149,30 @@ pub fn parse_error(error: serde_json::Error) -> Value {
     })
 }
 
+fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
+    let requested = params
+        .and_then(|value| value.get("protocolVersion"))
+        .and_then(Value::as_str);
+    requested
+        .and_then(|version| SUPPORTED_VERSIONS.iter().copied().find(|&v| v == version))
+        .unwrap_or(PROTOCOL_VERSION)
+}
+
 /// Dispatch one parsed JSON-RPC 2.0 request. Returns `None` for notifications.
 pub async fn dispatch(client: &Client, request: &Value) -> Option<Value> {
-    let id = request.get("id")?.clone();
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let id = request.get("id")?.clone();
     let response = match method {
         "initialize" => ok(
             id,
             json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": negotiate_protocol_version(request.get("params")),
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "hongkong-chinabus",
@@ -97,10 +209,17 @@ fn ok(id: Value, result: Value) -> Value {
 }
 
 fn tools() -> Value {
+    let live_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    });
     json!([
         {
             "name": "border_wait_times",
             "description": "Live Immigration Department queue times at Hong Kong land boundary control points (Lo Wu, Lok Ma Chau, Shenzhen Bay, HZMB, Heung Yuen Wai, Huanggang, Man Kam To, Sha Tau Kok).",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -111,6 +230,7 @@ fn tools() -> Value {
         {
             "name": "search_cross_border_coaches",
             "description": "Live GoByBus cross-border coach departures between Hong Kong and mainland China or Macao, including prices and seats. Resolves station names such as 'China HK City' or 'MGM Cotai'.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -125,6 +245,7 @@ fn tools() -> Value {
         {
             "name": "cross_border_ferry_board",
             "description": "Live Marine Department berthing board for ferries between Hong Kong (China Ferry Terminal, Macau Ferry Terminal) and mainland China / Macao ports.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -137,6 +258,7 @@ fn tools() -> Value {
         {
             "name": "cross_border_rail_info",
             "description": "East Rail service to Lo Wu and Lok Ma Chau, and the official MTR high-speed rail timetable from West Kowloon to Shenzhen and Guangzhou. HSR results are scheduled departures, not live train times.",
+            "annotations": live_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -261,12 +383,12 @@ fn resolve(
         .iter()
         .filter(|station| station.name.to_lowercase() == needle)
         .collect();
-    if !exact.is_empty() {
-        return Ok(exact
-            .into_iter()
-            .max_by_key(|station| adjacency.get(&station.id).map(Vec::len).unwrap_or(0))
-            .cloned()
-            .expect("exact match is not empty"));
+    if let Some(best) = exact
+        .into_iter()
+        .max_by_key(|station| adjacency.get(&station.id).map(Vec::len).unwrap_or(0))
+        .cloned()
+    {
+        return Ok(best);
     }
     let mut matches: Vec<&crate::api::CoachStation> = stations
         .iter()
@@ -295,5 +417,93 @@ fn resolve(
                 options.join(", ")
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_tools_have_complete_annotations() {
+        let listed = tools();
+        let list = listed.as_array().unwrap();
+        assert_eq!(list.len(), 4);
+        for tool in list {
+            let ann = tool["annotations"].as_object().expect("tool annotations");
+            assert_eq!(ann.get("readOnlyHint").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_version_negotiation_and_notifications() {
+        let client = Client::new().unwrap();
+        let v1 = dispatch(
+            &client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v1["result"]["protocolVersion"], "2024-11-05");
+
+        let v2 = dispatch(
+            &client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {"protocolVersion": "1999-01-01"}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2["result"]["protocolVersion"], PROTOCOL_VERSION);
+
+        assert!(
+            dispatch(
+                &client,
+                &json!({"jsonrpc": "2.0", "method": "notifications/cancelled"})
+            )
+            .await
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_enforces_limit_and_recovers() {
+        let mut reader = tokio::io::BufReader::new(&b"short\n0123456789abcdef\nnext\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Line("short".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Line("next".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            BoundedLine::Eof
+        );
     }
 }

@@ -93,6 +93,12 @@ enum Command {
         /// Optional Bearer / X-API-Key token required on /mcp.
         #[arg(long, env = "MCP_API_KEY")]
         api_key: Option<String>,
+        /// Allow binding HTTP to a non-loopback address without an API key (also MCP_ALLOW_UNAUTHENTICATED=1)
+        #[arg(long = "allow-unauthenticated")]
+        allow_unauthenticated: bool,
+        /// Comma-separated additional allowed HTTP Origin values (also MCP_ALLOWED_ORIGINS)
+        #[arg(long = "allowed-origins", value_name = "ORIGINS")]
+        allowed_origins: Option<String>,
     },
 }
 
@@ -136,11 +142,31 @@ async fn run() -> Result<()> {
             host,
             port,
             api_key,
+            allow_unauthenticated,
+            allowed_origins,
         } => {
             let api_key = api_key
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            mcp_http::serve(client, &host, port, api_key).await?;
+            let allow_unauthenticated = allow_unauthenticated
+                || std::env::var("MCP_ALLOW_UNAUTHENTICATED")
+                    .ok()
+                    .is_some_and(|value| mcp_http::env_flag_truthy(&value));
+            let allowed_origins = allowed_origins
+                .or_else(|| std::env::var("MCP_ALLOWED_ORIGINS").ok())
+                .map(|raw| mcp_http::parse_allowed_origins(&raw))
+                .unwrap_or_default();
+            mcp_http::serve_with_options(
+                client,
+                &host,
+                port,
+                mcp_http::HttpOptions {
+                    api_key,
+                    allow_unauthenticated,
+                    allowed_origins,
+                },
+            )
+            .await?;
         }
         Command::Borders { point } => {
             let mut report = client.borders().await?;
@@ -322,12 +348,12 @@ fn resolve(
         .iter()
         .filter(|station| station.name.to_lowercase() == needle)
         .collect();
-    if !exact.is_empty() {
-        return Ok(exact
-            .into_iter()
-            .max_by_key(|station| adjacency.get(&station.id).map(Vec::len).unwrap_or(0))
-            .cloned()
-            .expect("exact match is not empty"));
+    if let Some(best) = exact
+        .into_iter()
+        .max_by_key(|station| adjacency.get(&station.id).map(Vec::len).unwrap_or(0))
+        .cloned()
+    {
+        return Ok(best);
     }
     let mut matches: Vec<&CoachStation> = stations
         .iter()

@@ -34,6 +34,7 @@ impl ReqwestBackend {
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/hongkong-ai-labs/hongkong-chinabus-skill)"
             ))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45));
         let builder = crate::proxy::apply_proxy(builder)
             .map_err(|err| anyhow::anyhow!("proxy configuration error: {err}"))?;
@@ -199,7 +200,7 @@ impl Client {
         if let Some((at, body)) = self
             .cache
             .lock()
-            .expect("cross-border cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .cloned()
             && (now - at).to_std().is_ok_and(|elapsed| elapsed < ttl)
@@ -209,7 +210,7 @@ impl Client {
         let body = self.http.get_text(url).await?;
         self.cache
             .lock()
-            .expect("cross-border cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string(), (Utc::now(), body.clone()));
         Ok(body)
     }
